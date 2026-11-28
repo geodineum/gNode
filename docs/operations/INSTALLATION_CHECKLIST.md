@@ -31,7 +31,7 @@ cd gNode
 
 ### Step 2: Run Initialization Script
 ```bash
-./setup-gnode.sh
+./scripts/setup-gnode.sh
 ```
 
 **What happens during initialization:**
@@ -155,13 +155,6 @@ ps aux | grep gnode-daemon
 - [ ] Credentials centralized at `/etc/geodineum/credentials/`
 - [ ] Always use `REDISCLI_AUTH` env var for CLI auth (never `--pass` flag)
 
-### Optional: Run Test Suite
-```bash
-# Test all ValKey functions
-./scripts/test-all-valkey-functions.sh
-```
-- [ ] Tests pass successfully
-
 ```bash
 # Check gNode status
 ./scripts/check-gnode-status.sh
@@ -173,7 +166,7 @@ ps aux | grep gnode-daemon
 ### If Installation Fails
 
 #### Permission Issues
-- [ ] Run: `./setup-gnode.sh` (handles permissions automatically)
+- [ ] Run: `./scripts/setup-gnode.sh` (handles permissions automatically)
 - [ ] Verify gnode group exists: `getent group gnode`
 - [ ] User in gnode group: `groups | grep gnode`
 - [ ] Activated group: `newgrp gnode` or logout/login
@@ -226,7 +219,7 @@ If all these are true, your installation is complete:
 ## Next Steps After Installation
 
 1. **Read Documentation**
-   - [ ] Read `CLAUDE.md` for architecture details
+   - [ ] Read `CONTRACT.md` for architecture details
    - [ ] Check `COMMAND_SCHEMA.md` for command reference
 
 2. **Integrate with Application**
@@ -236,7 +229,7 @@ If all these are true, your installation is complete:
 
 3. **Production Preparation**
    - [ ] Configure monitoring and logging
-   - [ ] Set up automated backups of ValKey data (`./scripts/backup-valkey.sh`)
+   - [ ] Set up automated backups of ValKey data
 
 4. **Performance Tuning**
    - [ ] Adjust thread count if needed
@@ -266,12 +259,12 @@ sudo journalctl -u gnode-daemon -f
 ./scripts/load-valkey-functions.sh
 
 # Full setup/repair
-./setup-gnode.sh
+./scripts/setup-gnode.sh
 ```
 
 ## Support Resources
 
-- **Architecture Guide**: `CLAUDE.md`
+- **Architecture Guide**: `CONTRACT.md`
 - **Command Reference**: `COMMAND_SCHEMA.md`
 - **Permissions Guide**: `docs/operations/PERMISSIONS.md`
 - **GitHub Issues**: https://github.com/geodineum/gNode/issues

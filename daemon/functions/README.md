@@ -1,6 +1,6 @@
 # gNode ValKey Functions
 
-This directory contains 22 Lua function libraries (237+ functions) loaded into ValKey
+This directory contains 23 Lua function libraries (211 functions) loaded into ValKey
 via `./scripts/load-valkey-functions.sh`. Functions are first-class ValKey artifacts:
 persisted, replicated, and callable via `FCALL` from any language.
 
@@ -13,9 +13,9 @@ persisted, replicated, and callable via `FCALL` from any language.
 
 The script scans this directory plus any extension `functions/`
 directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
-(see the top-level README's Extension System section).
+(see [`docs/writing-extensions.md`](../../docs/writing-extensions.md)).
 
-## Base Libraries (22)
+## Base Libraries (23)
 
 ### Core & Utilities
 | Library | Functions | Purpose |
@@ -29,15 +29,15 @@ directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
 ### Discovery & Topology
 | Library | Functions | Purpose |
 |---------|-----------|---------|
-| `gnode_topology` | 5 | Published schema readers |
-| `gnode_topo` | - | The one topology: entities, indexes, edges, placements, routing, reach |
+| `gnode_topology` | 1 | Published schema reader (`GNODE_SCHEMA_GET`) |
+| `gnode_topo` | 29 | The one topology: entities, indexes, edges, placements, routing, reach |
 | `gnode_node` | 12 | Node registration + metrics |
-| `gnode_site` | 9 | Site management + discovery |
+| `gnode_site` | 13 | Site management + discovery |
 
 ### Streaming & Messaging
 | Library | Functions | Purpose |
 |---------|-----------|---------|
-| `gnode_stream` | 19 | Stream ops + consumer groups |
+| `gnode_stream` | 26 | Stream ops + consumer groups |
 | `gnode_protocol` | 6 | JSON/RESP3 encoding |
 | `gnode_pubsub` | 5 | Channel-based pub/sub |
 | `gnode_broadcast` | 4 | Pub-sub without consumer groups |
@@ -54,7 +54,9 @@ directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
 ### Operations
 | Library | Functions | Purpose |
 |---------|-----------|---------|
-| `gnode_config` | 11 | Configuration management |
+| `gnode_config` | 13 | Configuration management |
+| `gnode_gcore_config` | 9 | gCore configuration and secrets managers (`GCORE_MGR_*`) |
+| `gnode_analytics` | 3 | Server-side visitor analytics |
 | `gnode_monitoring` | 7 | System monitoring |
 | `gnode_resilience` | 13 | Circuit breaker, idempotency, leader election |
 
@@ -62,10 +64,10 @@ directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
 
 Additional libraries ship via signed extension bundles. They are
 discovered from `$GNODE_EXT_DIR` and loaded by the same script after
-the base libraries. See the top-level README's Extension System section
+the base libraries. See [`docs/writing-extensions.md`](../../docs/writing-extensions.md)
 for the discovery and signing protocol.
 
-Companion (unsigned) extension: [geodineum/gNode-CMS](https://github.com/geodineum/gNode-CMS)
+Companion (signed) extension: [geodineum/gNode-CMS](https://github.com/geodineum/gNode-CMS)
  — `gnode_asset` (10 functions).
 
 ## Calling Functions
@@ -83,4 +85,4 @@ Companion (unsigned) extension: [geodineum/gNode-CMS](https://github.com/geodine
 - All functions use `server.*` API (ValKey 7.2+), never `redis.*`
 - All `cjson.encode`/`cjson.decode` calls wrapped in `pcall`
 - Keys follow `{site_id}:namespace:key` pattern for ACL isolation
-- See `CLAUDE.md` section 8 for full reference
+- See [`COMMAND_SCHEMA.md`](../../COMMAND_SCHEMA.md) for every function's keys, arguments and return value

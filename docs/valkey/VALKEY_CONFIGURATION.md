@@ -529,7 +529,7 @@ masterauth <master-password>
 ## References
 
 - **ValKey Official Docs**: https://valkey.io/topics/valkey.conf/
-- **gNode Architecture**: See `CLAUDE.md` in project root
+- **gNode Architecture**: See `CONTRACT.md` in the repo root
 - **Security Guide**: https://valkey.io/topics/security/
 - **ACL Documentation**: https://valkey.io/topics/acl/
 - **Performance Tuning**: https://valkey.io/blog/unlock-one-million-rps/

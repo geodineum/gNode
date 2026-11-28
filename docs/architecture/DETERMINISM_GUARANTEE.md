@@ -63,4 +63,4 @@ exact same approximated result** — bit-for-bit identical.
 
 - Re-export shim: `daemon/src/geometric_precision.rs`
 - Arithmetic library: the `g_math` crate (`gMath/`), Q64.64 `embedded` profile
-- Architecture: `CLAUDE.md` §10 (The One Topology)
+- Architecture: `CONTRACT.md` (the one topology)

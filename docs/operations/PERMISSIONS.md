@@ -18,7 +18,7 @@ gNode uses a dedicated user and group (`gnode:gnode`) for security and proper pe
 To set up the gNode permission system correctly, run the main setup script:
 
 ```bash
-./setup-gnode.sh
+./scripts/setup-gnode.sh
 ```
 
 This script handles all permissions automatically:
@@ -45,7 +45,7 @@ ls -la run/
 
 If you see `Permission denied` errors when starting or stopping the daemon:
 
-1. Make sure you've run `./setup-gnode.sh`
+1. Make sure you've run `./scripts/setup-gnode.sh`
 2. Verify the systemd service is properly installed: `systemctl status gnode-daemon`
 3. Check file permissions in `.gnode/` directory
 
@@ -71,7 +71,7 @@ sudo kill <PID>
 
 ## Best Practices
 
-1. **Always run the setup script first**: `./setup-gnode.sh`
+1. **Always run the setup script first**: `./scripts/setup-gnode.sh`
 2. **Use systemd for service management**: `systemctl start/stop gnode-daemon`
 3. **Check status with**: `./scripts/check-gnode-status.sh`
 4. **Avoid running as root**: The daemon runs under its configured user

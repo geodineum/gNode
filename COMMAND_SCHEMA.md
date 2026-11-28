@@ -2,8 +2,8 @@
 
 Definitive reference for all daemon commands and ValKey Lua functions.
 
-**Base daemon**: 39 commands, 23 Lua libraries (210 functions)
-**With CMS extension** (default companion; opt out with `GEODINEUM_SKIP_CMS=true`): 58 commands, 24 Lua libraries (220 functions)
+**Base daemon**: 39 commands, 23 Lua libraries (211 functions)
+**With CMS extension** (default companion; opt out with `GEODINEUM_SKIP_CMS=true`): 58 commands, 24 Lua libraries (221 functions)
 
 > Counting basis — *commands* = one canonical command per row in Part 1
 > (the uppercase / camelCase / short forms are aliases, not separate
@@ -193,14 +193,14 @@ Source: `daemon/src/integration/handlers/geometric.rs`. One query on the one top
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
-| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, limit?: int = 10}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata}], layer, topology_key, lookup: "index"}` | Sorted by the daemon; unknown axes and words are errors |
+| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, absent?: [axis or colour], limit?: int = 0 (no limit)}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata, health, load}], layer, topology_key, lookup: "index"}` | `absent` keeps entities that declare none of the names; unknown axes, colours and words are errors |
 | `geometric_discover_range` | `GEOMETRIC_DISCOVER_RANGE` | the same | the same | The same query, kept as a name |
 
 ---
 
 ### One topology — edges (4 commands)
 
-Source: `daemon/src/integration/handlers/one_topology.rs`. The dependency edges of the constellation (SPEC-ONE-TOPOLOGY §8): an edge exists only if φ(from) > φ(to), φ = (top-level layer digit, fundamentality), so a cycle is impossible by one integer comparison. The entity's constellation is found from `from` (`for_entity`).
+Source: `daemon/src/integration/handlers/one_topology.rs`. The dependency edges of the constellation: an edge exists only if φ(from) > φ(to), φ = (top-level layer digit, fundamentality), so a cycle is impossible by one integer comparison. The entity's constellation is found from `from` (`for_entity`).
 
 | Command | Aliases | Parameters | Returns | Description |
 |---|---|---|---|---|
@@ -216,9 +216,9 @@ Source: `daemon/src/integration/handlers/service.rs`
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
-| `register_service` | `registerService`, `REGISTER_SERVICE` | `{id: string, shape?: string = "app", environment?: string = "production", axes?: {axis: word \| [words] \| fraction}, metadata?: object, on?: string, capacity_weight?: int = 1, heartbeat?: string, holds?: [string], requires?: [string], peers?: [string], constellation?: string}` | `{status, service_id, shape, topology_key, placement?, updated}` | Declare an entity by name on the one topology (SPEC-ONE-TOPOLOGY §4): the daemon codes the words and refuses one it does not know; a number for an axis word is refused; `on` makes a 4.2 placement with `capacity_weight` (0 = standby); `holds`/`requires`/`peers` are the REACH labels |
+| `register_service` | `registerService`, `REGISTER_SERVICE` | `{id: string, shape?: string = "app", environment?: string = "production", axes?: {axis: word \| [words] \| fraction}, metadata?: object, on?: string, capacity_weight?: int = 1, heartbeat?: string, holds?: [string], requires?: [string], peers?: [string], constellation?: string}` | `{status, service_id, shape, topology_key, placement?, updated}` | Declare an entity by name on the one topology: the daemon codes the words and refuses one it does not know; a number for an axis word is refused; `on` makes a 4.2 placement with `capacity_weight` (0 = standby); `holds`/`requires`/`peers` are the REACH labels |
 | `deregister_service` | `deregisterService`, `DEREGISTER_SERVICE` | `{service_id: string}` (alias `id`) | `{status: "deregistered"\|"not_found", service_id}` | Remove an entity with its indexes, edges and placements |
-| `discover_with_endpoints` | `DISCOVER_WITH_ENDPOINTS`, `service_endpoints` | `{layer?, facets?, axes?, endpoint_registry?: string, limit?: int = 10}` | `{count, services: [{service_id, endpoints}], endpoints_error?}` | The query of `geometric_discover`, each id enriched with its endpoints from `GNODE_ENDPOINT_LIST` (gNode-BROKER); `endpoints_error` gives the reason when endpoints could not be listed |
+| `discover_with_endpoints` | `DISCOVER_WITH_ENDPOINTS`, `service_endpoints` | `{layer?, facets?, axes?, endpoint_registry?: string, limit?: int = 0 (no limit)}` | `{count, services: [{service_id, endpoints}], endpoints_error?}` | The query of `geometric_discover`, each id enriched with its endpoints from `GNODE_ENDPOINT_LIST` (gNode-BROKER); `endpoints_error` gives the reason when endpoints could not be listed |
 
 ---
 
@@ -340,21 +340,21 @@ All functions use `FCALL <function_name> <numkeys> [keys...] [args...]`. The `se
 
 ---
 
-### gnode_topo — 28 functions
+### gnode_topo — 29 functions
 
-The one topology of a constellation (`{c}:gnode:constellation`, SPEC-ONE-TOPOLOGY §1–§5): one record shape for every layer, indexes and facet sets maintained by the library, placements with rings, in-flight sets, REACH labels and the deny list, derived writes under the writer lease. `GNODE_TOPO_CREATE/LIST/DELETE/STATS/EXISTS` and the entity/edge getters also serve the Pro named topologies `{c}:gnode:topo:<name>` (D16).
+The one topology of a constellation (`{c}:gnode:constellation`): one record shape for every layer, indexes and facet sets maintained by the library, placements with rings, in-flight sets, REACH labels and the deny list, derived writes under the writer lease. `GNODE_TOPO_CREATE/LIST/DELETE/STATS/EXISTS` and the entity/edge getters also serve the named topologies `{c}:gnode:topo:<name>` (created by the gNode-TOPO extension).
 
 | Function | Keys | Args | Returns | Description |
 |----------|------|------|---------|-------------|
-| `GNODE_TOPO_CREATE` | `{c}:gnode:topo:registry` | topology_key, definition_json | JSON topology metadata | Create a named topology |
-| `GNODE_TOPO_SET_DERIVED` | tk [, lease_key] | entity_id, updates_json `{"<slot>": {"pd": float, "pr": "<raw>"}}`, "", "", ts?, "", node_id | `{ok}` | Zone-B (derived) write under the writer lease; indexes and the ring follow (the arguments kept for position: z_score, snapshot_key, hashed_width? | `{ok, eid, n, ds, zs}` | Write measured coordinates into a stored entity without moving it: `bk` and voxel membership are untouched, `m.ds` records the measurement time, and the `z_order` set is updated when `z_score` is given. `updates_json` is `{"<index>": {"pd": <float>, "pr": "<raw>"}}` — both scales come from the daemon, Lua has no Q64.64. An index below `hashed_width` is refused: those coordinates are the bucket key |
-| `GNODE_TOPO_ADD_EDGE` | topology_key | from_id, to_id, edge_json | `{ok, f, t}` | Add directed edge |
-| `GNODE_TOPO_REMOVE_EDGE` | topology_key | from_id, to_id | `{ok}` | Remove directed edge |
+| `GNODE_TOPO_CREATE` | `{c}:gnode:topo:registry` | topology_key, definition_json | `{ok, tk, ct, ts}` | Create a named topology; `definition_json` needs `name` (also `constraint_type`, `description`, `topology_type`); refused when it exists |
+| `GNODE_TOPO_SET_DERIVED` | tk [, lease_key] | entity_id, updates_json, z_score?, snapshot_key?, ts?, hashed_width?, node_id? | `{ok, eid, n, ds, zs}` | Write derived values into a stored entity without moving it. `updates_json` is `{"<slot 16-19>": {"pd": <float>, "pr": "<raw>", "s"?: <index score>}, "m"?: {...}}`: both scales come from the daemon, Lua has no Q64.64; `m` merges derived facts (e.g. `scale_out`) into the record's metadata. A slot the provider owns or outside 16-19 is refused. `ts` (default now) is stored as `m.ds`. With a lease key, only the holder (`node_id`) may write; indexes and the ring follow; the generation moves only when a derived value changed |
+| `GNODE_TOPO_ADD_EDGE` | topology_key | from_id, to_id, edge_json | `{ok, f, t, upd}` | Add directed edge |
+| `GNODE_TOPO_REMOVE_EDGE` | topology_key | from_id, to_id | `{ok, f, t}` | Remove directed edge |
 | `GNODE_TOPO_GET_ENTITIES` | topology_key | entity_ids_json or `"*"`, include_edges? | `{req, fnd, mis?, ents}` | Entities by ID array, or every entity of the topology with `"*"` |
-| `GNODE_TOPO_GET_ENTITY` | topology_key | entity_id | `{id, x, y, z, bk, zs, ra, m}` | Get single entity |
+| `GNODE_TOPO_GET_ENTITY` | topology_key | entity_id | the stored entity record (`id, sh, ly, ro, env, pd, pr, q, c, m, ra`, placements also `of, on, hb, w`) | Get single entity |
 | `GNODE_TOPO_GET_EDGE` | topology_key | from_id, to_id | `{f, t, zd, m}` | Get specific edge |
-| `GNODE_TOPO_GET_EDGES` | topology_key | entity_id, direction | `{out, in}` | Get all edges for entity |
-| `GNODE_TOPO_STATS` | topology_key | — | `{entity_count, edge_count, ...}` | Topology statistics |
+| `GNODE_TOPO_GET_EDGES` | topology_key | entity_id, direction? (`outgoing`\|`incoming`\|`both` = both) | `{eid, dir, out?, ocnt?, in?, icnt?}` | Edges of an entity |
+| `GNODE_TOPO_STATS` | topology_key | — | `{tk, n, ct, ec, xc, tec, txc, zoc, zr: {mn, mx}, ca, ok}` | Topology statistics: actual and tracked entity and edge counts; `ok` = they agree |
 | `GNODE_TOPO_LIST` | `{c}:gnode:topo:registry` | filter_type? | JSON array of topology metadata | List the constellation's named topologies |
 | `GNODE_TOPO_DELETE` | `{c}:gnode:topo:registry` | topology_key, "CONFIRM" | `{ok, deleted_keys}` | Delete topology (safety flag required) |
 | `GNODE_TOPO_EXISTS` | topology_key | — | `{exists: bool}` | Check topology existence |
@@ -376,6 +376,7 @@ The one topology of a constellation (`{c}:gnode:constellation`, SPEC-ONE-TOPOLOG
 | `GNODE_TOPO_CAN_REACH` | tk | caller, target, now_ms | `[0\|1, reason]` | φ(target) < φ(caller) or declared peer; env ∈ {env(caller), global}; requires ⊆ holds; no live deny. Undeclared ⇒ 0. `no-writes` |
 | `GNODE_TOPO_HEALTH_DERIVE` | tk [, lease_key] | now_s, fresh_s [, node_id] | `[fresh, placements, entities]` | Placement health from the heartbeat key it names (dead when missing or stale, unknown when none can be named); entity health = max over placements; ring membership follows; stamps `m.hs` (never `m.ds`, which only `GNODE_TOPO_SET_DERIVED` writes) |
 | `GNODE_TOPO_VERIFY` | tk | — | `OK` or the first violation | Invariants: counts, index ↔ record agreement, placement references, φ on every edge, ring membership. `no-writes` |
+| `GNODE_TOPO_GEN` | tk | — | the generation, a string of digits (`"0"` before the first write) | The constellation's generation: moves on every change a reader would see, never on reads or routing counters. `no-writes` |
 
 ### gnode_topology — 1 function
 
@@ -784,9 +785,9 @@ Asset storage and bundle manifest management.
 
 | Tier | Libraries | Functions | Commands |
 |------|-----------|-----------|----------|
-| Base | 23 | 210 | 39 |
+| Base | 23 | 211 | 39 |
 | CMS (default companion) | 1 | 10 | 19 |
-| **Total (core + CMS)** | **24** | **220** | **58** |
+| **Total (core + CMS)** | **24** | **221** | **58** |
 
 Additional signed extensions are commercial and load from `$GNODE_EXT_DIR`;
 they contribute their own libraries, functions, and commands and are

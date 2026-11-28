@@ -68,9 +68,9 @@ Most PHP callers never touch the wire at all - they use the reference client,
   pairs; DTAP environments stay isolated across relays.
 - **Signed extensions** - additional command and Lua surface loads only from
   Ed25519-signed extension bundles verified against the baked-in author key.
-  Advanced topology - a named multi-topology registry, cross-topology queries,
-  and dependency graphs - ships this way as the **gNode-TOPO** extension
-  (Chapter 2), not in the base daemon.
+  A named multi-topology command set (`topo_*`, `registry_*`, `cross_*`) ships
+  this way as the **gNode-TOPO** extension (Chapter 2); dependency edges and the
+  Lua library are in the base daemon.
 
 ## Contract
 
@@ -103,7 +103,7 @@ AUTH="$(sudo cat /etc/geodineum/credentials/valkey.password)"
 #    keys in one slot. Write {mysite}, not mysite.
 REDISCLI_AUTH="$AUTH" redis-cli -p 47445 XADD '{mysite}:gnode:unified:production' '*' \
     id req-001 t c c register_service \
-    p '{"id":"svc-1","capabilities":{"protocol":0.1,"latency_class":0.25}}' \
+    p '{"id":"svc-1","shape":"daemon","axes":{"protocol":["gnode_stream"],"latency_class":"responsive"}}' \
     ss mysite sn node-1 ts 1718000000000
 
 # 2. Poll the response key (10-second TTL - read within a few seconds)

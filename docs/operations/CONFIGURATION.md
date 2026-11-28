@@ -240,7 +240,7 @@ ExecStart=/opt/gNode/daemon/target/release/gnode-daemon \
 Configuration is centralized at `/etc/geodineum/`:
 
 ```
-/etc/geodineum/bootstrap.env                              # Ecosystem-wide (world-readable, NO SECRETS)
+/etc/geodineum/bootstrap.env                              # Ecosystem-wide (gnode:geodineum 640, NO SECRETS; the daemon refuses to start if it is wider)
 /etc/geodineum/components/gnode-daemon/daemon.env          # Daemon tuning (gnode:gnode 640)
 /opt/geodineum/gNode/.env                                  # Development overrides (optional)
 ```
@@ -253,7 +253,7 @@ The systemd service loads these in order (later files override earlier).
 # ValKey Connection (used by scripts and setup)
 VALKEY_HOST=127.0.0.1
 VALKEY_PORT=47445
-VALKEY_PASSWORD=your_password_here
+VALKEY_PASSWORD_FILE=/etc/geodineum/credentials/valkey.password
 
 # Authentication (always use REDISCLI_AUTH, never --pass flag)
 REDISCLI_AUTH=your_password_here
@@ -270,7 +270,7 @@ GNODE_MAX_BATCH_SIZE=500
 # Consumer Group
 GNODE_GROUP_NAME=gnode-daemon
 
-# Add more as needed in daemon/src/config.rs:load_config_from_env()
+# The full list: daemon/src/config.rs:apply_env_overrides()
 ```
 
 ### Example .env File
@@ -580,7 +580,7 @@ See [NODE_QUICKSTART.md](NODE_QUICKSTART.md) for detailed examples.
 **Centralized config** (`/etc/geodineum/`):
 ```
 /etc/geodineum/
-├── bootstrap.env                                      # Ecosystem-wide settings (644)
+├── bootstrap.env                                      # Ecosystem-wide settings (640)
 ├── components/
 │   └── gnode-daemon/
 │       ├── daemon.env                                 # Daemon tuning (gnode:gnode 640)
@@ -866,10 +866,10 @@ approximate_trim: false
 ## Related Documentation
 
 - **[SYSTEMD_SERVICES.md](SYSTEMD_SERVICES.md)** - Systemd service management
-- **[README.md](../README.md)** - Installation and usage
-- **[CLAUDE.md](../CLAUDE.md)** - Architecture reference
+- **[README.md](../../README.md)** - Installation and usage
+- **[CONTRACT.md](../../CONTRACT.md)** - Integration contract
 - **[daemon/config/stream-config.yaml](../../daemon/config/stream-config.yaml)** - Default YAML config
-- **[daemon/src/config.rs](../daemon/src/config.rs)** - Configuration code
+- **[daemon/src/config.rs](../../daemon/src/config.rs)** - Configuration code
 
 ---
 

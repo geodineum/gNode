@@ -571,8 +571,7 @@ $redis = new Redis();
 
 ## Related Documentation
 
-- **docs/ACL_PASSWORD_MANAGEMENT.md** - User-facing guide with examples
-- **CLAUDE.md** - System architecture with ACL authentication section
+- **docs/valkey/ACL_PASSWORD_MANAGEMENT.md** - User-facing guide with examples
 - **scripts/onboard-service.sh** - ACL user creation from the manifest (run by `geodineum register`)
 - **scripts/valkey-cli-secure.sh** - Wrapper script using REDISCLI_AUTH
 

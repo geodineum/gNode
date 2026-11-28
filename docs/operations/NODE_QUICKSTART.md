@@ -31,7 +31,7 @@ git clone https://github.com/geodineum/gNode.git
 cd gNode
 
 # 2. Run full setup (builds daemon, starts ValKey, loads functions)
-./setup-gnode.sh
+./scripts/setup-gnode.sh
 
 # 3. Start as master
 ./daemon/target/release/gnode-daemon \
@@ -335,4 +335,4 @@ REDISCLI_AUTH="$(cat .gnode/valkey_daemon.password)" \
 ## Related Documentation
 
 - [CONFIGURATION.md](CONFIGURATION.md) - Configuration reference
-- [../CLAUDE.md](../../CLAUDE.md) - Architecture reference
+- [CONTRACT.md](../../CONTRACT.md) - Integration contract

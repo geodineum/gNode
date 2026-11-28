@@ -20,17 +20,17 @@ Service A                      gNode Daemon                     Service B
     │◄── relay ack ────────────────┤                                │
     │   {relayed:true, target:...}  │                     processes ─┤
     │                               │                                │
-    │◄──────────────── response via _rr (B writes to A's stream) ───┤
+    │◄── daemon sets {A}:res:<id> from B's reply carrying _rr ──────┤
 ```
 
 1. Service A sends a command to its own unified stream with `_rt` (relay target)
 2. gNode resolves the target — by service ID (one pick over the service's ring of healthy placements), or explicit stream key
 3. Permission check — may A reach B? (`GNODE_TOPO_CAN_REACH`; refused unless every condition holds)
 4. Format translation — if A speaks `standard_json` and B expects `compact_json`, params are converted automatically
-5. gNode posts the translated command to B's unified stream with `_rr` pointing back to A
-6. A receives an immediate relay-accepted ack (so it doesn't time out)
-7. B processes the command normally and responds to the `_rr` stream
-8. A reads the response from its own unified stream
+5. gNode posts the translated command to B's unified stream; the daemon stamps `_rr` (the stream the command was read from) and `ss` (that stream's site) over whatever the caller wrote
+6. A receives an immediate relay-accepted ack on its stream (so it doesn't time out)
+7. B processes the command and answers on its own stream with `t=r`, `ri` and the `_rr` it was given
+8. gNode, reading B's stream, writes that reply to `{A}:res:<id>`, the key A polls (only for a command it forwarded to B)
 
 Services never need to know each other's stream keys. They never need cross-keyspace ACL permissions. gNode handles all routing, permission, and translation.
 
@@ -200,59 +200,34 @@ Both services get their own consumer group on the shared stream. Communication i
 
 Every relay operation is tracked. Metrics are aggregated per source:target pair and flushed to ValKey every 30 seconds.
 
-### Viewing relay stats
+### Reading relay stats
 
-```json
-{"c": "topology_heatmap"}
+There is no command for them. Read the HASH directly: one field per `<source_site>:<target_site>` pair, each a JSON counter object.
+
+```sh
+HGETALL '{geodineum}:gnode:telemetry:relay'
 ```
 
-or the alias:
-
 ```json
-{"c": "relay_stats"}
-```
-
-Response:
-```json
-{
-  "pairs": [
-    {
-      "source": "analytics",
-      "target": "geodineum_comms",
-      "count": 142,
-      "ok": 140,
-      "err": 2,
-      "translated": 12,
-      "avg_latency_ms": 3,
-      "commands": {"send_notification": 130, "get_status": 12}
-    }
-  ],
-  "total_relays": 142,
-  "total_ok": 140,
-  "total_err": 2,
-  "total_translated": 12,
-  "pair_count": 1
-}
+{"count": 142, "ok": 140, "err": 2, "total_ms": 426, "translated": 12, "commands": {"send_notification": 130, "get_status": 12}}
 ```
 
 Fields:
 - `count` — total relay operations for this pair
 - `ok` / `err` — successful / failed relays
 - `translated` — relays where format translation was applied
-- `avg_latency_ms` — average relay processing time (resolve + permission + translate + XADD)
+- `total_ms` — summed relay processing time (resolve + permission + translate + XADD); divide by `count` for the average
 - `commands` — per-command breakdown
 
-Storage key: `{topology_ns}:gnode:telemetry:relay` (HASH). Counters are additive across daemon restarts and worker threads.
+Storage key: `{topology_ns}:gnode:telemetry:relay` (HASH, `{topology_ns}` is the constellation, e.g. `geodineum`). Counters are additive across daemon restarts and worker threads.
 
 ---
 
 ## Response Routing
 
-Responses are routed back to the source automatically via the `_rr` (relay_reply_to) field.
+Responses are routed back to the source via the `_rr` (relay_reply_to) field.
 
-When gNode forwards a command, it sets `_rr` to the source's unified stream key. The target service processes the command normally. When the response is generated, gNode checks for `_rr` and sends the response to that stream instead of the local stream.
-
-The source service reads the response from its own unified stream — no special handling required. The response includes the original `ri` (request ID) for correlation.
+When gNode forwards a command, it sets `_rr` to the stream the command was read from (a caller's own `_rr` is overwritten). The target service processes the command and answers on its own stream with the ordinary response shape (`t=r`, `ri`, `st`, `r`) plus that `_rr`. The daemon never answers a command that carries `_rt` or `_rr` itself. It reads the service's reply and writes it to the origin's `{site}:res:<ri>` key, but only when it forwarded that correlation id to this stream's owner for that origin. The response carries the original `ri` for correlation.
 
 If the target never responds, the source will not receive a response. The RelayTracker evicts stale tracking entries after 30 seconds. Client-side timeouts should be implemented by the calling service.
 
@@ -279,7 +254,7 @@ If the target never responds, the source will not receive a response. The RelayT
 | Field | Description | Required |
 |-------|-------------|----------|
 | `_rt` | Relay target: service ID or explicit stream key | Yes (triggers relay) |
-| `_rr` | Reply-to stream override (set automatically by gNode) | No (auto-set) |
+| `_rr` | Reply-to stream (set by gNode; a caller's value is overwritten) | No (auto-set) |
 
 ### Channel commands
 
@@ -294,7 +269,7 @@ If the target never responds, the source will not receive a response. The RelayT
 
 | Command | Description |
 |---------|-------------|
-| `topology_heatmap` / `relay_stats` | Relay interaction matrix with format translation stats |
+| (none) | Relay counters are read from `{topology_ns}:gnode:telemetry:relay`; see Telemetry & Diagnostics |
 
 ### Format commands
 

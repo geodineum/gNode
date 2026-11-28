@@ -38,7 +38,7 @@ gNode uses two systemd services that work together:
 
 ### gnode-daemon.service
 **Purpose**: gNode (Geodineum Service Daemon)
-**Dependencies**: Requires valkey-gnode.service
+**Dependencies**: Wants and is PartOf valkey-gnode.service (a hard `Requires=` is absent so worker nodes without that unit can restart the daemon)
 **User**: gnode (system user)
 **Logs**: `journalctl -u gnode-daemon`
 
@@ -109,7 +109,7 @@ This creates:
 **Option 2: Complete Setup**
 ```bash
 # One-command setup (includes ValKey + gNode)
-./setup-gnode.sh --valkey-production
+./scripts/setup-gnode.sh --valkey-production
 ```
 
 ### Installing gNode Daemon Service
@@ -163,9 +163,8 @@ sudo systemctl is-active gnode-daemon
 # Start in correct order
 sudo systemctl start valkey-gnode gnode-daemon
 
-# Or let dependency management handle it
+# Starting gnode-daemon alone also pulls in valkey-gnode.service (Wants=), where the unit exists
 sudo systemctl start gnode-daemon
-# This automatically starts valkey-gnode.service first
 ```
 
 ### Stopping Services
@@ -424,7 +423,7 @@ sudo systemctl start gnode-daemon
 ls -la /etc/geodineum/credentials/valkey_daemon.password
 
 # If missing, run setup
-./setup-gnode.sh
+./scripts/setup-gnode.sh
 ```
 
 3. **Daemon binary not found**

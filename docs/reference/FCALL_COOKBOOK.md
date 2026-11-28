@@ -3,9 +3,9 @@
 ```yaml
 @PRIME: gNode-FCALL|ValKey-functions|XADD-XREADGROUP|multi-language|
         service-topology|geometric-discover|staleness|health-stream|
-        circuit-breaker|distributed-tracing|pub-sub|cache-ops
+        circuit-breaker|pub-sub|cache-ops
 @AUDIENCE: developers-integrating-with-gNode-from-any-language
-@PREREQUISITE: CLAUDE.md(§2-§8)|running-gNode-daemon|registered-site
+@PREREQUISITE: CONTRACT.md|running-gNode-daemon|registered-site
 ```
 
 ---
@@ -110,11 +110,13 @@ Send the `register_service` command via stream.
 **CLI**:
 ```bash
 # Via stream command
-./scripts/valkey-cli-secure.sh XADD staging_my_app:gnode:unified:production '*' \
+./scripts/valkey-cli-secure.sh XADD {staging_my_app}:gnode:unified:production '*' \
   id "reg-$(date +%s)" \
   cmd "register_service" \
-  params '{"id":"MyService","shape":"app","environment":"production","axes":{"protocol":"resp3","latency_class":"fast"},"metadata":{"type":"worker","version":"1.0"}}' \
-  _cr "1"
+  params '{"id":"MyService","shape":"app","environment":"production","axes":{"protocol":"gnode_stream","latency_class":"responsive"},"metadata":{"type":"worker","version":"1.0"}}' \
+  t "c" \
+  ss "staging_my_app" \
+  sn "node-1"
 ```
 
 **Python**:
@@ -122,29 +124,29 @@ Send the `register_service` command via stream.
 import json, time
 
 # Via stream (recommended)
-r.xadd('staging_my_app:gnode:unified:production', {
+r.xadd('{staging_my_app}:gnode:unified:production', {
     'id': f'reg-{int(time.time())}',
     'cmd': 'register_service',
     'params': json.dumps({
         'id': 'MyService',
-        'shape': 'app', 'axes': {'protocol': 'resp3', 'latency_class': 'fast'},
+        'shape': 'app', 'axes': {'protocol': 'gnode_stream', 'latency_class': 'responsive'},
         'metadata': {'type': 'worker'}
     }),
-    '_cr': '1'
+    't': 'c', 'ss': 'staging_my_app', 'sn': 'node-1'
 })
 ```
 
 **Node.js**:
 ```javascript
-await client.xadd('staging_my_app:gnode:unified:production', '*',
+await client.xadd('{staging_my_app}:gnode:unified:production', '*',
   'id', `reg-${Date.now()}`,
   'cmd', 'register_service',
   'params', JSON.stringify({
     id: 'MyService',
-    shape: 'app', axes: { protocol: 'resp3', latency_class: 'fast' },
+    shape: 'app', axes: { protocol: 'gnode_stream', latency_class: 'responsive' },
     metadata: { type: 'worker' }
   }),
-  '_cr', '1'
+  't', 'c', 'ss', 'staging_my_app', 'sn', 'node-1'
 );
 ```
 
@@ -152,7 +154,7 @@ await client.xadd('staging_my_app:gnode:unified:production', '*',
 ```php
 $gnode->execute('register_service', [
     'id' => 'MyService',
-    'shape' => 'app', 'axes' => ['protocol' => 'resp3', 'latency_class' => 'fast'],
+    'shape' => 'app', 'axes' => ['protocol' => 'gnode_stream', 'latency_class' => 'responsive'],
     'metadata' => ['type' => 'worker'],
 ]);
 ```
@@ -162,16 +164,16 @@ $gnode->execute('register_service', [
 use redis::Commands;
 
 redis::cmd("XADD")
-    .arg("staging_my_app:gnode:unified:production")
+    .arg("{staging_my_app}:gnode:unified:production")
     .arg("*")
     .arg("id").arg(format!("reg-{}", chrono::Utc::now().timestamp()))
     .arg("cmd").arg("register_service")
     .arg("params").arg(serde_json::json!({
         "id": "MyService",
-        "shape": "app", "axes": {"protocol": "resp3", "latency_class": "fast"},
+        "shape": "app", "axes": {"protocol": "gnode_stream", "latency_class": "responsive"},
         "metadata": {"type": "worker"}
     }).to_string())
-    .arg("_cr").arg("1")
+    .arg("t").arg("c").arg("ss").arg("staging_my_app").arg("sn").arg("node-1")
     .query::<String>(&mut conn)?;
 ```
 
@@ -179,16 +181,18 @@ redis::cmd("XADD")
 ```go
 params, _ := json.Marshal(map[string]interface{}{
     "id":           "MyService",
-    "shape": "app", "axes": map[string]string{"protocol": "resp3", "latency_class": "fast"},
+    "shape": "app", "axes": map[string]string{"protocol": "gnode_stream", "latency_class": "responsive"},
     "metadata":     map[string]string{"type": "worker"},
 })
 rdb.XAdd(ctx, &redis.XAddArgs{
-    Stream: "staging_my_app:gnode:unified:production",
+    Stream: "{staging_my_app}:gnode:unified:production",
     Values: map[string]interface{}{
         "id":     fmt.Sprintf("reg-%d", time.Now().Unix()),
         "cmd":    "register_service",
         "params": string(params),
-        "_cr":    "1",
+        "t":      "c",
+        "ss":     "staging_my_app",
+        "sn":     "node-1",
     },
 }).Result()
 ```
@@ -201,43 +205,45 @@ Find the entities of a layer whose facets and axis ranges match, in one index qu
 
 **CLI**:
 ```bash
-./scripts/valkey-cli-secure.sh XADD staging_my_app:gnode:unified:production '*' \
+./scripts/valkey-cli-secure.sh XADD {staging_my_app}:gnode:unified:production '*' \
   id "disc-$(date +%s)" \
   cmd "geometric_discover" \
-  params '{"layer":"app","facets":{"protocol":["resp3"]},"limit":5}' \
-  _cr "1"
+  params '{"layer":"app","facets":{"protocol":["gnode_stream"]},"limit":5}' \
+  t "c" \
+  ss "staging_my_app" \
+  sn "node-1"
 ```
 
 **Python**:
 ```python
-r.xadd('staging_my_app:gnode:unified:production', {
+r.xadd('{staging_my_app}:gnode:unified:production', {
     'id': f'disc-{int(time.time())}',
     'cmd': 'geometric_discover',
     'params': json.dumps({
-        'layer': 'app', 'facets': {'protocol': ['resp3']},
+        'layer': 'app', 'facets': {'protocol': ['gnode_stream']},
         'limit': 5
     }),
-    '_cr': '1'
+    't': 'c', 'ss': 'staging_my_app', 'sn': 'node-1'
 })
 ```
 
 **Node.js**:
 ```javascript
-await client.xadd('staging_my_app:gnode:unified:production', '*',
+await client.xadd('{staging_my_app}:gnode:unified:production', '*',
   'id', `disc-${Date.now()}`,
   'cmd', 'geometric_discover',
   'params', JSON.stringify({
-    layer: 'app', facets: { protocol: ['resp3'] },
+    layer: 'app', facets: { protocol: ['gnode_stream'] },
     limit: 5
   }),
-  '_cr', '1'
+  't', 'c', 'ss', 'staging_my_app', 'sn', 'node-1'
 );
 ```
 
 **PHP (gNode-Client)**:
 ```php
 $results = $gnode->execute('geometric_discover', [
-    'layer' => 'app', 'facets' => ['protocol' => ['resp3']],
+    'layer' => 'app', 'facets' => ['protocol' => ['gnode_stream']],
     'limit' => 5,
 ]);
 ```
@@ -247,31 +253,33 @@ $results = $gnode->execute('geometric_discover', [
 use redis::Commands;
 
 redis::cmd("XADD")
-    .arg("staging_my_app:gnode:unified:production")
+    .arg("{staging_my_app}:gnode:unified:production")
     .arg("*")
     .arg("id").arg(format!("disc-{}", chrono::Utc::now().timestamp()))
     .arg("cmd").arg("geometric_discover")
     .arg("params").arg(serde_json::json!({
-        "layer": "app", "facets": {"protocol": ["resp3"]},
+        "layer": "app", "facets": {"protocol": ["gnode_stream"]},
         "limit": 5
     }).to_string())
-    .arg("_cr").arg("1")
+    .arg("t").arg("c").arg("ss").arg("staging_my_app").arg("sn").arg("node-1")
     .query::<String>(&mut conn)?;
 ```
 
 **Go**:
 ```go
 params, _ := json.Marshal(map[string]interface{}{
-    "layer": "app", "facets": map[string][]string{"protocol": {"resp3"}},
+    "layer": "app", "facets": map[string][]string{"protocol": {"gnode_stream"}},
     "limit":        5,
 })
 rdb.XAdd(ctx, &redis.XAddArgs{
-    Stream: "staging_my_app:gnode:unified:production",
+    Stream: "{staging_my_app}:gnode:unified:production",
     Values: map[string]interface{}{
         "id":     fmt.Sprintf("disc-%d", time.Now().Unix()),
         "cmd":    "geometric_discover",
         "params": string(params),
-        "_cr":    "1",
+        "t":      "c",
+        "ss":     "staging_my_app",
+        "sn":     "node-1",
     },
 }).Result()
 ```
@@ -284,11 +292,13 @@ Get detailed description of a registered service entity: axes, edges, placements
 
 **CLI (via stream)**:
 ```bash
-./scripts/valkey-cli-secure.sh XADD staging_my_app:gnode:unified:production '*' \
+./scripts/valkey-cli-secure.sh XADD {staging_my_app}:gnode:unified:production '*' \
   id "desc-$(date +%s)" \
   cmd "service_describe" \
   params '{"entity_id":"MyService"}' \
-  _cr "1"
+  t "c" \
+  ss "staging_my_app" \
+  sn "node-1"
 ```
 
 **CLI (direct FCALL — raw entity without enrichment)**:
@@ -300,11 +310,11 @@ Get detailed description of a registered service entity: axes, edges, placements
 **Python**:
 ```python
 # Via stream (recommended — includes health)
-r.xadd('staging_my_app:gnode:unified:production', {
+r.xadd('{staging_my_app}:gnode:unified:production', {
     'id': f'desc-{int(time.time())}',
     'cmd': 'service_describe',
     'params': json.dumps({'entity_id': 'MyService'}),
-    '_cr': '1'
+    't': 'c', 'ss': 'staging_my_app', 'sn': 'node-1'
 })
 
 # Direct FCALL (raw entity data only)
@@ -316,11 +326,11 @@ entity = json.loads(raw)
 **Node.js**:
 ```javascript
 // Via stream
-await client.xadd('staging_my_app:gnode:unified:production', '*',
+await client.xadd('{staging_my_app}:gnode:unified:production', '*',
   'id', `desc-${Date.now()}`,
   'cmd', 'service_describe',
   'params', JSON.stringify({ entity_id: 'MyService' }),
-  '_cr', '1'
+  't', 'c', 'ss', 'staging_my_app', 'sn', 'node-1'
 );
 
 // Direct FCALL
@@ -343,12 +353,12 @@ use redis::Commands;
 
 // Via stream (recommended — includes health)
 redis::cmd("XADD")
-    .arg("staging_my_app:gnode:unified:production")
+    .arg("{staging_my_app}:gnode:unified:production")
     .arg("*")
     .arg("id").arg(format!("desc-{}", chrono::Utc::now().timestamp()))
     .arg("cmd").arg("service_describe")
     .arg("params").arg(serde_json::json!({"entity_id": "MyService"}).to_string())
-    .arg("_cr").arg("1")
+    .arg("t").arg("c").arg("ss").arg("staging_my_app").arg("sn").arg("node-1")
     .query::<String>(&mut conn)?;
 
 // Direct FCALL (raw entity data only)
@@ -366,12 +376,14 @@ let entity: serde_json::Value = serde_json::from_str(&raw)?;
 // Via stream (recommended — includes health)
 params, _ := json.Marshal(map[string]string{"entity_id": "MyService"})
 rdb.XAdd(ctx, &redis.XAddArgs{
-    Stream: "staging_my_app:gnode:unified:production",
+    Stream: "{staging_my_app}:gnode:unified:production",
     Values: map[string]interface{}{
         "id":     fmt.Sprintf("desc-%d", time.Now().Unix()),
         "cmd":    "service_describe",
         "params": string(params),
-        "_cr":    "1",
+        "t":      "c",
+        "ss":     "staging_my_app",
+        "sn":     "node-1",
     },
 }).Result()
 
@@ -388,7 +400,7 @@ raw, err := rdb.FCall(ctx, "GNODE_TOPO_GET_ENTITY",
 
 The universal pattern for sending any command to gNode via the unified stream.
 
-**Stream key format**: `{service_id}:gnode:unified:{environment}`
+**Stream key format**: `{service_id}:gnode:unified:{environment}` (the braces are literal)
 
 **Fields**:
 | Field | Required | Description |
@@ -397,36 +409,40 @@ The universal pattern for sending any command to gNode via the unified stream.
 | `cmd` | Yes | Command name (case-insensitive) |
 | `params` | Yes | JSON-encoded parameters |
 | `_gh` | No | Routing hint (e.g., `"inference"`) |
-| `_cr` | No | Set to `"1"` to include response in stream |
+| `t` | Yes | Message type, `c` for a command: an entry without a known type is acknowledged and dropped |
+| `ss` | Yes | Source site (your service id) |
+| `sn` | Yes | Source node |
 
 **CLI**:
 ```bash
-./scripts/valkey-cli-secure.sh XADD staging_my_app:gnode:unified:production '*' \
+./scripts/valkey-cli-secure.sh XADD {staging_my_app}:gnode:unified:production '*' \
   id "cmd-$(date +%s)" \
   cmd "ping" \
   params '{}' \
-  _cr "1"
+  t "c" \
+  ss "staging_my_app" \
+  sn "node-1"
 ```
 
 **Python**:
 ```python
 cmd_id = f'cmd-{int(time.time() * 1000)}'
-r.xadd('staging_my_app:gnode:unified:production', {
+r.xadd('{staging_my_app}:gnode:unified:production', {
     'id': cmd_id,
     'cmd': 'status',
     'params': '{}',
-    '_cr': '1'
+    't': 'c', 'ss': 'staging_my_app', 'sn': 'node-1'
 })
 ```
 
 **Node.js**:
 ```javascript
 const cmdId = `cmd-${Date.now()}`;
-await client.xadd('staging_my_app:gnode:unified:production', '*',
+await client.xadd('{staging_my_app}:gnode:unified:production', '*',
   'id', cmdId,
   'cmd', 'status',
   'params', '{}',
-  '_cr', '1'
+  't', 'c', 'ss', 'staging_my_app', 'sn', 'node-1'
 );
 ```
 
@@ -436,12 +452,12 @@ use redis::Commands;
 
 let cmd_id = format!("cmd-{}", chrono::Utc::now().timestamp_millis());
 redis::cmd("XADD")
-    .arg("staging_my_app:gnode:unified:production")
+    .arg("{staging_my_app}:gnode:unified:production")
     .arg("*")
     .arg("id").arg(&cmd_id)
     .arg("cmd").arg("status")
     .arg("params").arg("{}")
-    .arg("_cr").arg("1")
+    .arg("t").arg("c").arg("ss").arg("staging_my_app").arg("sn").arg("node-1")
     .query::<String>(&mut conn)?;
 ```
 
@@ -449,12 +465,14 @@ redis::cmd("XADD")
 ```go
 cmdId := fmt.Sprintf("cmd-%d", time.Now().UnixMilli())
 rdb.XAdd(ctx, &redis.XAddArgs{
-    Stream: "staging_my_app:gnode:unified:production",
+    Stream: "{staging_my_app}:gnode:unified:production",
     Values: map[string]interface{}{
         "id":     cmdId,
         "cmd":    "status",
         "params": "{}",
-        "_cr":    "1",
+        "t":      "c",
+        "ss":     "staging_my_app",
+        "sn":     "node-1",
     },
 }).Result()
 ```
@@ -463,119 +481,43 @@ rdb.XAdd(ctx, &redis.XAddArgs{
 
 ## §6 Read Response
 
-Read responses from the unified stream using consumer groups. Responses have an `id` field matching the command ID and a `status` of `"ok"` or `"error"`.
+The daemon writes the response of a command to the polling key `{ss}:res:{id}` (`ss` and `id` as sent) with a 10-second TTL; poll it within a few seconds. Do not read the unified stream for it: that stream is the daemon's own input, read in the consumer groups `gnode-daemon` and `gnode-workers`. The JSON is `{id, status: "ok"|"error", result, error, timestamp}`.
 
-**CLI** (one-shot read, newest entries):
+**CLI**:
 ```bash
-./scripts/valkey-cli-secure.sh XREVRANGE staging_my_app:gnode:unified:production + - COUNT 5
+./scripts/valkey-cli-secure.sh GET '{staging_my_app}:res:reg-1700000000'
 ```
 
 **Python**:
 ```python
-# Create consumer group (once)
-try:
-    r.xgroup_create('staging_my_app:gnode:unified:production', 'my-app', id='0', mkstream=True)
-except redis.ResponseError:
-    pass  # Group already exists
+import json, time
 
-# Read responses
-responses = r.xreadgroup(
-    'my-app', 'consumer-1',
-    {'staging_my_app:gnode:unified:production': '>'},
-    count=10,
-    block=5000  # 5s timeout
-)
-
-for stream, messages in responses:
-    for msg_id, fields in messages:
-        if 'status' in fields:
-            # This is a response
-            print(f"Response {fields['id']}: {fields['status']}")
-            if 'result' in fields:
-                result = json.loads(fields['result'])
-        r.xack('staging_my_app:gnode:unified:production', 'my-app', msg_id)
+def await_response(r, site, cmd_id, timeout=5.0):
+    key = f'{{{site}}}:res:{cmd_id}'
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        raw = r.get(key)
+        if raw:
+            return json.loads(raw)
+        time.sleep(0.05)
+    return None
 ```
 
 **Node.js**:
 ```javascript
-// Create consumer group (once)
-try {
-  await client.xgroup('CREATE', 'staging_my_app:gnode:unified:production',
-    'my-app', '0', 'MKSTREAM');
-} catch (e) { /* already exists */ }
-
-// Read responses
-const results = await client.xreadgroup(
-  'GROUP', 'my-app', 'consumer-1',
-  'COUNT', 10, 'BLOCK', 5000,
-  'STREAMS', 'staging_my_app:gnode:unified:production', '>'
-);
-```
-
-**PHP (gNode-Client)**:
-```php
-// gNode-Client handles XREADGROUP internally
-$response = $gnode->execute('ping', []);
-// Returns parsed response directly
-```
-
-**Rust**:
-```rust
-use redis::Commands;
-
-// Create consumer group (once)
-let _: Result<(), _> = redis::cmd("XGROUP")
-    .arg("CREATE")
-    .arg("staging_my_app:gnode:unified:production")
-    .arg("my-app")
-    .arg("0")
-    .arg("MKSTREAM")
-    .query(&mut conn);
-
-// Read responses
-let results: redis::Value = redis::cmd("XREADGROUP")
-    .arg("GROUP").arg("my-app").arg("consumer-1")
-    .arg("COUNT").arg(10)
-    .arg("BLOCK").arg(5000)
-    .arg("STREAMS").arg("staging_my_app:gnode:unified:production")
-    .arg(">")
-    .query(&mut conn)?;
-
-// ACK after processing
-redis::cmd("XACK")
-    .arg("staging_my_app:gnode:unified:production")
-    .arg("my-app")
-    .arg(msg_id)
-    .query::<i64>(&mut conn)?;
-```
-
-**Go**:
-```go
-// Create consumer group (once)
-rdb.XGroupCreateMkStream(ctx,
-    "staging_my_app:gnode:unified:production",
-    "my-app", "0").Err()
-
-// Read responses
-streams, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
-    Group:    "my-app",
-    Consumer: "consumer-1",
-    Streams:  []string{"staging_my_app:gnode:unified:production", ">"},
-    Count:    10,
-    Block:    5 * time.Second,
-}).Result()
-
-for _, stream := range streams {
-    for _, msg := range stream.Messages {
-        if status, ok := msg.Values["status"]; ok {
-            fmt.Printf("Response %s: %s\n", msg.Values["id"], status)
-        }
-        // ACK after processing
-        rdb.XAck(ctx, "staging_my_app:gnode:unified:production",
-            "my-app", msg.ID).Result()
-    }
+async function awaitResponse(client, site, cmdId, timeoutMs = 5000) {
+  const key = `{${site}}:res:${cmdId}`;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const raw = await client.get(key);
+    if (raw) return JSON.parse(raw);
+    await new Promise(r => setTimeout(r, 50));
+  }
+  return null;
 }
 ```
+
+**PHP (gNode-Client)**: `$gnode->execute(...)` sends the command and polls this key for you.
 
 ---
 
@@ -586,7 +528,7 @@ Publish a message to a pub/sub channel with history and rate limiting.
 **CLI**:
 ```bash
 ./scripts/valkey-cli-secure.sh FCALL GNODE_PUBSUB_PUBLISH 1 \
-  "staging_my_app:pubsub" \
+  "{staging_my_app}:pubsub" \
   "topology_updates" \
   '{"event":"service_registered","service_id":"MyService","timestamp":1708234567}'
 ```
@@ -594,7 +536,7 @@ Publish a message to a pub/sub channel with history and rate limiting.
 **Python**:
 ```python
 result = r.fcall('GNODE_PUBSUB_PUBLISH', 1,
-    'staging_my_app:pubsub',
+    '{staging_my_app}:pubsub',
     'topology_updates',
     json.dumps({
         'event': 'service_registered',
@@ -607,7 +549,7 @@ result = r.fcall('GNODE_PUBSUB_PUBLISH', 1,
 **Node.js**:
 ```javascript
 const result = await client.call('FCALL', 'GNODE_PUBSUB_PUBLISH', 1,
-  'staging_my_app:pubsub',
+  '{staging_my_app}:pubsub',
   'topology_updates',
   JSON.stringify({
     event: 'service_registered',
@@ -619,7 +561,7 @@ const result = await client.call('FCALL', 'GNODE_PUBSUB_PUBLISH', 1,
 
 **PHP (gNode-Client)**:
 ```php
-$gnode->fcall('GNODE_PUBSUB_PUBLISH', ['staging_my_app:pubsub'], [
+$gnode->fcall('GNODE_PUBSUB_PUBLISH', ['{staging_my_app}:pubsub'], [
     'topology_updates',
     json_encode(['event' => 'service_registered', 'service_id' => 'MyService'])
 ]);
@@ -640,7 +582,7 @@ let message = serde_json::json!({
 let result: String = redis::cmd("FCALL")
     .arg("GNODE_PUBSUB_PUBLISH")
     .arg(1)
-    .arg("staging_my_app:pubsub")
+    .arg("{staging_my_app}:pubsub")
     .arg("topology_updates")
     .arg(message.to_string())
     .query(&mut conn)?;
@@ -654,7 +596,7 @@ message, _ := json.Marshal(map[string]interface{}{
     "timestamp":  time.Now().Unix(),
 })
 result, err := rdb.FCall(ctx, "GNODE_PUBSUB_PUBLISH",
-    []string{"staging_my_app:pubsub"},
+    []string{"{staging_my_app}:pubsub"},
     "topology_updates",
     string(message),
 ).Result()
@@ -670,18 +612,18 @@ Atomic cache operations with optional TTL.
 ```bash
 # Set with 300s TTL
 ./scripts/valkey-cli-secure.sh FCALL GNODE_CACHE_SET 1 \
-  "staging_my_app:cache" "user:123:profile" '{"name":"Alice"}' 300
+  "{staging_my_app}:cache" "user:123:profile" '{"name":"Alice"}' 300
 
 # Get
 ./scripts/valkey-cli-secure.sh FCALL GNODE_CACHE_GET 1 \
-  "staging_my_app:cache" "user:123:profile"
+  "{staging_my_app}:cache" "user:123:profile"
 ```
 
 **Python**:
 ```python
 # Set
 r.fcall('GNODE_CACHE_SET', 1,
-    'staging_my_app:cache',
+    '{staging_my_app}:cache',
     'user:123:profile',
     json.dumps({'name': 'Alice'}),
     300  # TTL seconds
@@ -689,7 +631,7 @@ r.fcall('GNODE_CACHE_SET', 1,
 
 # Get
 cached = r.fcall('GNODE_CACHE_GET', 1,
-    'staging_my_app:cache',
+    '{staging_my_app}:cache',
     'user:123:profile'
 )
 if cached:
@@ -700,23 +642,23 @@ if cached:
 ```javascript
 // Set
 await client.call('FCALL', 'GNODE_CACHE_SET', 1,
-  'staging_my_app:cache', 'user:123:profile',
+  '{staging_my_app}:cache', 'user:123:profile',
   JSON.stringify({ name: 'Alice' }), 300);
 
 // Get
 const cached = await client.call('FCALL', 'GNODE_CACHE_GET', 1,
-  'staging_my_app:cache', 'user:123:profile');
+  '{staging_my_app}:cache', 'user:123:profile');
 ```
 
 **PHP (gNode-Client)**:
 ```php
 // Set
-$gnode->fcall('GNODE_CACHE_SET', ['staging_my_app:cache'], [
+$gnode->fcall('GNODE_CACHE_SET', ['{staging_my_app}:cache'], [
     'user:123:profile', json_encode(['name' => 'Alice']), 300
 ]);
 
 // Get
-$cached = $gnode->fcall('GNODE_CACHE_GET', ['staging_my_app:cache'], [
+$cached = $gnode->fcall('GNODE_CACHE_GET', ['{staging_my_app}:cache'], [
     'user:123:profile'
 ]);
 ```
@@ -729,7 +671,7 @@ use redis::Commands;
 redis::cmd("FCALL")
     .arg("GNODE_CACHE_SET")
     .arg(1)
-    .arg("staging_my_app:cache")
+    .arg("{staging_my_app}:cache")
     .arg("user:123:profile")
     .arg(serde_json::json!({"name": "Alice"}).to_string())
     .arg(300)
@@ -739,7 +681,7 @@ redis::cmd("FCALL")
 let cached: Option<String> = redis::cmd("FCALL")
     .arg("GNODE_CACHE_GET")
     .arg(1)
-    .arg("staging_my_app:cache")
+    .arg("{staging_my_app}:cache")
     .arg("user:123:profile")
     .query(&mut conn)?;
 if let Some(val) = cached {
@@ -751,7 +693,7 @@ if let Some(val) = cached {
 ```go
 // Set with 300s TTL
 rdb.FCall(ctx, "GNODE_CACHE_SET",
-    []string{"staging_my_app:cache"},
+    []string{"{staging_my_app}:cache"},
     "user:123:profile",
     `{"name":"Alice"}`,
     300,
@@ -759,7 +701,7 @@ rdb.FCall(ctx, "GNODE_CACHE_SET",
 
 // Get
 cached, err := rdb.FCall(ctx, "GNODE_CACHE_GET",
-    []string{"staging_my_app:cache"},
+    []string{"{staging_my_app}:cache"},
     "user:123:profile",
 ).Result()
 if err == nil {
@@ -778,15 +720,15 @@ Three-state circuit breaker (CLOSED → OPEN → HALF_OPEN) for resilient servic
 ```bash
 # Check if circuit is open (returns JSON with state)
 ./scripts/valkey-cli-secure.sh FCALL GNODE_RESILIENCE_CIRCUIT_CHECK 1 \
-  "staging_my_app:resilience" "payment-gateway"
+  "{staging_my_app}:resilience" "payment-gateway"
 
 # Record success (closes circuit if half-open)
 ./scripts/valkey-cli-secure.sh FCALL GNODE_RESILIENCE_CIRCUIT_SUCCESS 1 \
-  "staging_my_app:resilience" "payment-gateway"
+  "{staging_my_app}:resilience" "payment-gateway"
 
 # Record failure (may trip circuit open)
 ./scripts/valkey-cli-secure.sh FCALL GNODE_RESILIENCE_CIRCUIT_FAILURE 1 \
-  "staging_my_app:resilience" "payment-gateway"
+  "{staging_my_app}:resilience" "payment-gateway"
 
 ```
 
@@ -794,16 +736,16 @@ Three-state circuit breaker (CLOSED → OPEN → HALF_OPEN) for resilient servic
 ```python
 # Check before calling external service
 state = json.loads(r.fcall('GNODE_RESILIENCE_CIRCUIT_CHECK', 1,
-    'staging_my_app:resilience', 'payment-gateway'))
+    '{staging_my_app}:resilience', 'payment-gateway'))
 
 if state.get('allowed'):
     try:
         result = call_payment_gateway()
         r.fcall('GNODE_RESILIENCE_CIRCUIT_SUCCESS', 1,
-            'staging_my_app:resilience', 'payment-gateway')
+            '{staging_my_app}:resilience', 'payment-gateway')
     except Exception:
         r.fcall('GNODE_RESILIENCE_CIRCUIT_FAILURE', 1,
-            'staging_my_app:resilience', 'payment-gateway')
+            '{staging_my_app}:resilience', 'payment-gateway')
 else:
     # Circuit is OPEN — use fallback
     result = use_cached_response()
@@ -812,16 +754,16 @@ else:
 **Node.js**:
 ```javascript
 const state = JSON.parse(await client.call('FCALL', 'GNODE_RESILIENCE_CIRCUIT_CHECK', 1,
-  'staging_my_app:resilience', 'payment-gateway'));
+  '{staging_my_app}:resilience', 'payment-gateway'));
 
 if (state.allowed) {
   try {
     const result = await callPaymentGateway();
     await client.call('FCALL', 'GNODE_RESILIENCE_CIRCUIT_SUCCESS', 1,
-      'staging_my_app:resilience', 'payment-gateway');
+      '{staging_my_app}:resilience', 'payment-gateway');
   } catch (e) {
     await client.call('FCALL', 'GNODE_RESILIENCE_CIRCUIT_FAILURE', 1,
-      'staging_my_app:resilience', 'payment-gateway');
+      '{staging_my_app}:resilience', 'payment-gateway');
   }
 }
 ```
@@ -829,16 +771,16 @@ if (state.allowed) {
 **PHP (gNode-Client)**:
 ```php
 $state = json_decode($gnode->fcall('GNODE_RESILIENCE_CIRCUIT_CHECK',
-    ['staging_my_app:resilience'], ['payment-gateway']), true);
+    ['{staging_my_app}:resilience'], ['payment-gateway']), true);
 
 if ($state['allowed']) {
     try {
         $result = callPaymentGateway();
         $gnode->fcall('GNODE_RESILIENCE_CIRCUIT_SUCCESS',
-            ['staging_my_app:resilience'], ['payment-gateway']);
+            ['{staging_my_app}:resilience'], ['payment-gateway']);
     } catch (\Exception $e) {
         $gnode->fcall('GNODE_RESILIENCE_CIRCUIT_FAILURE',
-            ['staging_my_app:resilience'], ['payment-gateway']);
+            ['{staging_my_app}:resilience'], ['payment-gateway']);
     }
 }
 ```
@@ -851,7 +793,7 @@ use redis::Commands;
 let state_json: String = redis::cmd("FCALL")
     .arg("GNODE_RESILIENCE_CIRCUIT_CHECK")
     .arg(1)
-    .arg("staging_my_app:resilience")
+    .arg("{staging_my_app}:resilience")
     .arg("payment-gateway")
     .query(&mut conn)?;
 let state: serde_json::Value = serde_json::from_str(&state_json)?;
@@ -862,7 +804,7 @@ if state["allowed"].as_bool().unwrap_or(false) {
             redis::cmd("FCALL")
                 .arg("GNODE_RESILIENCE_CIRCUIT_SUCCESS")
                 .arg(1)
-                .arg("staging_my_app:resilience")
+                .arg("{staging_my_app}:resilience")
                 .arg("payment-gateway")
                 .query::<String>(&mut conn)?;
         }
@@ -870,7 +812,7 @@ if state["allowed"].as_bool().unwrap_or(false) {
             redis::cmd("FCALL")
                 .arg("GNODE_RESILIENCE_CIRCUIT_FAILURE")
                 .arg(1)
-                .arg("staging_my_app:resilience")
+                .arg("{staging_my_app}:resilience")
                 .arg("payment-gateway")
                 .query::<String>(&mut conn)?;
         }
@@ -882,7 +824,7 @@ if state["allowed"].as_bool().unwrap_or(false) {
 ```go
 // Check before calling external service
 stateJSON, err := rdb.FCall(ctx, "GNODE_RESILIENCE_CIRCUIT_CHECK",
-    []string{"staging_my_app:resilience"},
+    []string{"{staging_my_app}:resilience"},
     "payment-gateway",
 ).Result()
 
@@ -892,12 +834,12 @@ json.Unmarshal([]byte(fmt.Sprint(stateJSON)), &state)
 if allowed, ok := state["allowed"].(bool); ok && allowed {
     if err := callPaymentGateway(); err == nil {
         rdb.FCall(ctx, "GNODE_RESILIENCE_CIRCUIT_SUCCESS",
-            []string{"staging_my_app:resilience"},
+            []string{"{staging_my_app}:resilience"},
             "payment-gateway",
         ).Result()
     } else {
         rdb.FCall(ctx, "GNODE_RESILIENCE_CIRCUIT_FAILURE",
-            []string{"staging_my_app:resilience"},
+            []string{"{staging_my_app}:resilience"},
             "payment-gateway",
         ).Result()
     }
@@ -907,7 +849,7 @@ if allowed, ok := state["allowed"].(bool); ok && allowed {
 
 ## §10 Health Update
 
-High-frequency health metrics sent to the health stream. Uses compressed field names for bandwidth.
+High-frequency health metrics sent to the health stream. Uses compressed field names for bandwidth. The daemon acknowledges these entries without reading them: its load figures come from its own observations of reply latency, so a self-report is telemetry for other readers of the stream, not an input to routing.
 
 **Stream key**: `{service_id}:gnode:health` (ONE per site, no environment suffix)
 
@@ -926,7 +868,7 @@ High-frequency health metrics sent to the health stream. Uses compressed field n
 
 **CLI**:
 ```bash
-./scripts/valkey-cli-secure.sh XADD staging_my_app:gnode:health '*' \
+./scripts/valkey-cli-secure.sh XADD {staging_my_app}:gnode:health '*' \
   t "lu" \
   si "MyService" \
   l "0.35" \
@@ -940,7 +882,7 @@ High-frequency health metrics sent to the health stream. Uses compressed field n
 
 **Python**:
 ```python
-r.xadd('staging_my_app:gnode:health', {
+r.xadd('{staging_my_app}:gnode:health', {
     't': 'lu',
     'si': 'MyService',
     'l': '0.35',
@@ -955,7 +897,7 @@ r.xadd('staging_my_app:gnode:health', {
 
 **Node.js**:
 ```javascript
-await client.xadd('staging_my_app:gnode:health', '*',
+await client.xadd('{staging_my_app}:gnode:health', '*',
   't', 'lu',
   'si', 'MyService',
   'l', '0.35',
@@ -985,7 +927,7 @@ $gnode->sendHealthUpdate([
 **Rust**:
 ```rust
 redis::cmd("XADD")
-    .arg("staging_my_app:gnode:health")
+    .arg("{staging_my_app}:gnode:health")
     .arg("*")
     .arg("t").arg("lu")
     .arg("si").arg("MyService")
@@ -1006,7 +948,7 @@ redis::cmd("XADD")
 **Go**:
 ```go
 rdb.XAdd(ctx, &redis.XAddArgs{
-    Stream: "staging_my_app:gnode:health",
+    Stream: "{staging_my_app}:gnode:health",
     Values: map[string]interface{}{
         "t":   "lu",
         "si":  "MyService",
@@ -1032,9 +974,8 @@ rdb.XAdd(ctx, &redis.XAddArgs{
 | Describe entity | `XADD` cmd=`service_describe` | `{service_id}:gnode:unified:{env}` |
 | Raw entity get | `FCALL GNODE_TOPO_GET_ENTITY` | `{<c>}:gnode:constellation` |
 | Send command | `XADD` | `{service_id}:gnode:unified:{env}` |
-| Read response | `XREADGROUP` | `{service_id}:gnode:unified:{env}` |
+| Read response | `GET` | `{service_id}:res:{id}` |
 | Pub/sub publish | `FCALL GNODE_PUBSUB_PUBLISH` | `{service_id}:pubsub` |
 | Cache get/set | `FCALL GNODE_CACHE_GET/SET` | `{service_id}:cache` |
-| Circuit breaker | `FCALL GNODE_CIRCUIT_*` | `{service_id}:resilience` |
-| Trace span | `FCALL GNODE_SPAN_*` | `{service_id}:tracing` |
+| Circuit breaker | `FCALL GNODE_RESILIENCE_CIRCUIT_*` | `{service_id}:resilience` |
 | Health update | `XADD` | `{service_id}:gnode:health` |
