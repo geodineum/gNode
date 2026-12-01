@@ -207,13 +207,20 @@ pub use content_compressor::{compress_smart, compress_and_encode, decode_and_dec
 pub mod template_renderer;
 pub use template_renderer::{
     register_template,
+    register_template_for_site,
     render_template,
+    render_template_for_site,
     render_string,
     delete_template,
+    delete_template_for_site,
     invalidate_template,
+    invalidate_template_for_site,
     list_templates,
+    list_templates_for_site,
     get_template_metadata,
+    get_template_metadata_for_site,
     get_template_dependencies,
+    get_template_dependencies_for_site,
     TemplateError,
 };
 

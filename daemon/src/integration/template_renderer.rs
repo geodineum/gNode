@@ -316,82 +316,190 @@ fn validate_template_id(id: &str) -> Result<(), TemplateError> {
     Ok(())
 }
 
-/// Register a template for runtime rendering with topology integration
+/// Validate and normalize `site_id` for per-site template isolation.
 ///
-/// Templates are registered as services with:
-/// - Service ID: `template:{template_id}`
-/// - Zero capabilities (not used for discovery)
-/// - Dependencies: Stored in topology.dependencies for DAG tracking
-/// - Cycle detection: Automatic via topology's topological sort
-///
-/// # Arguments
-///
-/// * `id` - Unique template identifier
-/// * `content` - Template content (Tera syntax)
-/// * `config` - gNode configuration for ValKey connection
-///
-/// # Returns
-///
-/// * `Ok(Vec<String>)` - List of partial templates referenced via {% include %}
-/// * `Err(IntegrationError)` - If registration fails or circular dependency detected
-///
-/// # Security
-///
-/// - Auto-escaping is enabled by default for XSS prevention
-/// - Template execution is sandboxed (no file system or process access)
-/// - Template IDs are validated to prevent path traversal
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let partials = register_template(
-///     "layout",
-///     "<html>{% include 'header' %}<body>{{ content }}</body></html>",
-///     &config
-/// )?;
-/// // partials = ["header"]
-/// // Registered in topology with service_id = "template:layout"
-/// // topology.dependencies["template:layout"] = ["template:header"]
-/// ```
-pub fn register_template(
+/// Empty `site_id` maps to `"default"` for legacy/internal callers.
+/// Rejects `"__"` (the internal separator between site and template ID) and
+/// path/key delimiters so two sites can never collide on the same Tera key.
+fn normalize_site_id(site_id: &str) -> Result<&str, TemplateError> {
+    if site_id.is_empty() {
+        return Ok("default");
+    }
+    if site_id.contains("__")
+        || site_id.contains('/')
+        || site_id.contains('\\')
+        || site_id.contains('\0')
+        || site_id.contains(':')
+        || site_id.contains('{')
+        || site_id.contains('}')
+        || site_id.chars().any(char::is_whitespace)
+    {
+        return Err(TemplateError::ValidationError(format!(
+            "Invalid site_id for template scoping: {:?}",
+            site_id
+        )));
+    }
+    Ok(site_id)
+}
+
+/// Internal Tera & dependency-graph key for a template owned by `site_id`.
+pub fn scoped_template_key(site_id: &str, id: &str) -> Result<String, TemplateError> {
+    let site = normalize_site_id(site_id)?;
+    validate_template_id(id)?;
+    Ok(format!("{}__{}", site, id))
+}
+
+/// Hash-tagged ValKey key for a template owned by `site_id`.
+pub fn valkey_template_key(site_id: &str, id: &str) -> Result<String, TemplateError> {
+    let site = normalize_site_id(site_id)?;
+    validate_template_id(id)?;
+    Ok(format!("{{{}}}:template:{}", site, id))
+}
+
+/// Return true if any `include`, `extends`, or `import` tag in `content` does not
+/// start with a single quoted literal (e.g. Tera's list form `{% include ["a", "b"] %}`
+/// or a variable), which would bypass per-site include rewriting.
+pub fn names_a_template_otherwise(content: &str) -> bool {
+    lazy_static! {
+        static ref TAG_PATTERN: Regex = Regex::new(
+            r"\{%[-+]?\s*(?:include|extends|import)\b\s*(.?)"
+        ).unwrap();
+    }
+    TAG_PATTERN
+        .captures_iter(content)
+        .any(|c| !matches!(&c[1], "\"" | "'"))
+}
+
+/// Rewrite every `{% include|extends|import 'name' %}` directive in `content` so it
+/// resolves inside `site_id`'s own Tera namespace (`{site_id}__{name}`).
+pub fn rewrite_site_includes(site_id: &str, content: &str) -> Result<String, TemplateError> {
+    let site = normalize_site_id(site_id)?;
+    if names_a_template_otherwise(content) {
+        return Err(TemplateError::ValidationError(
+            "Templates may only include, extend, or import a single quoted template name".to_string(),
+        ));
+    }
+    lazy_static! {
+        static ref NAMED_INCLUDE: Regex = Regex::new(
+            r#"(\{%[-+]?\s*(?:include|extends|import)\s+)(["'])([^"']+)["']"#
+        ).unwrap();
+    }
+    // Validate every referenced template ID before rewriting
+    for cap in NAMED_INCLUDE.captures_iter(content) {
+        validate_template_id(&cap[3])?;
+    }
+    Ok(NAMED_INCLUDE
+        .replace_all(content, |c: &regex::Captures| {
+            format!("{}{}{}__{}{}", &c[1], &c[2], site, &c[3], &c[2])
+        })
+        .into_owned())
+}
+
+/// Register a template in the in-memory Tera engine and `TEMPLATE_DEPS` graph for `site_id`
+/// (without touching ValKey). Returns `(scoped_key, clean_partials)`.
+fn register_template_in_memory_for_site(
+    site_id: &str,
     id: &str,
     content: &str,
-    _config: &GNodeSettings,
-) -> IntegrationResult<Vec<String>> {
-    // Validate template ID
-    validate_template_id(id).map_err(IntegrationError::from)?;
+) -> IntegrationResult<(String, Vec<String>)> {
+    let scoped_id = scoped_template_key(site_id, id).map_err(IntegrationError::from)?;
+    let rewritten = rewrite_site_includes(site_id, content).map_err(IntegrationError::from)?;
 
-    // Extract include directives for dependency tracking
+    // Extract clean unprefixed partial names for callers, and scoped names for TEMPLATE_DEPS
     let partials = extract_includes(content);
+    let scoped_partials: Vec<String> = partials
+        .iter()
+        .map(|p| scoped_template_key(site_id, p))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(IntegrationError::from)?;
 
-    // Register template in Tera engine
+    // Check for circular includes before adding to Tera
+    {
+        let graph = TEMPLATE_DEPS.read().map_err(|e| {
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire template-deps lock: {}", e),
+            )
+        })?;
+        if template_include_cycle(&graph, &scoped_id, &scoped_partials) {
+            return Err(TemplateError::CompilationFailed(format!(
+                "Template '{}' introduces a circular include dependency",
+                id
+            ))
+            .into());
+        }
+    }
+
+    // Register template in Tera engine (syntax validation happens here)
     {
         let mut tera = TERA_ENGINE.write().map_err(|e| {
-            IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire Tera write lock: {}", e))
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire Tera write lock: {}", e),
+            )
         })?;
 
-        // Add template to engine (syntax validation happens here)
-        tera.add_raw_template(id, content).map_err(|e| {
+        tera.add_raw_template(&scoped_id, &rewritten).map_err(|e| {
             TemplateError::CompilationFailed(format!("Template '{}' compilation failed: {}", id, e))
         })?;
     }
 
-    // Store template in ValKey for persistence
-    let template_key = format!("template:{}", id);
-    let metadata_key = format!("template:{}:meta", id);
+    // Record dependencies in TEMPLATE_DEPS (re-checking cycle under write lock)
+    {
+        let mut graph = TEMPLATE_DEPS.write().map_err(|e| {
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire template-deps lock: {}", e),
+            )
+        })?;
+        if template_include_cycle(&graph, &scoped_id, &scoped_partials) {
+            if let Ok(mut tera) = TERA_ENGINE.write() {
+                tera.templates.remove(&scoped_id);
+            }
+            return Err(TemplateError::CompilationFailed(format!(
+                "Template '{}' introduces a circular include dependency",
+                id
+            ))
+            .into());
+        }
+        graph.insert(scoped_id.clone(), scoped_partials);
+    }
 
-    with_connection(|conn| {
-        // Store template content
+    Ok((scoped_id, partials))
+}
+
+/// Register a template scoped to `site_id` in Tera, ValKey (`{site_id}:template:{id}`),
+/// and `TEMPLATE_DEPS`.
+///
+/// Two sites registering the same `id` (e.g. `"homepage"`) get completely independent
+/// entries in Tera, ValKey, and the include dependency graph.
+pub fn register_template_for_site(
+    site_id: &str,
+    id: &str,
+    content: &str,
+    _config: &GNodeSettings,
+) -> IntegrationResult<Vec<String>> {
+    let (scoped_id, partials) = register_template_in_memory_for_site(site_id, id, content)?;
+
+    // Store original template content in ValKey under the site's hash tag
+    let template_key = valkey_template_key(site_id, id).map_err(IntegrationError::from)?;
+    let metadata_key = format!("{}:meta", template_key);
+
+    let persist_res = with_connection(|conn| {
         redis::cmd("SET")
             .arg(&template_key)
             .arg(content)
             .query::<()>(conn)
             .map_err(|e| {
-                IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to store template in ValKey: {}", e))
+                IntegrationError::new(
+                    IntegrationErrorKind::ScriptExecution,
+                    format!("Failed to store template in ValKey: {}", e),
+                )
             })?;
 
-        // Store metadata (dependencies, timestamp)
         let metadata = serde_json::json!({
+            "site_id": normalize_site_id(site_id).unwrap_or("default"),
+            "template_id": id,
             "dependencies": partials,
             "timestamp": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -405,99 +513,125 @@ pub fn register_template(
             .arg(metadata.to_string())
             .query::<()>(conn)
             .map_err(|e| {
-                IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to store template metadata: {}", e))
+                IntegrationError::new(
+                    IntegrationErrorKind::ScriptExecution,
+                    format!("Failed to store template metadata: {}", e),
+                )
             })?;
 
         Ok(())
-    })?;
+    });
 
-    // Record the template's include-dependencies in the local template graph,
-    // rejecting circular includes. Daemon-local cache state, not service topology.
-    {
-        let mut graph = TEMPLATE_DEPS.write().map_err(|e| {
-            IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire template-deps lock: {}", e))
-        })?;
-
-        if template_include_cycle(&graph, id, &partials) {
-            // Circular include — roll back the Tera registration and fail closed.
-            if let Ok(mut tera) = TERA_ENGINE.write() {
-                tera.templates.remove(id);
-            }
-            return Err(TemplateError::CompilationFailed(
-                format!("Template '{}' introduces a circular include dependency", id)
-            ).into());
+    if let Err(e) = persist_res {
+        if let Ok(mut tera) = TERA_ENGINE.write() {
+            tera.templates.remove(&scoped_id);
         }
-
-        graph.insert(id.to_string(), partials.clone());
+        if let Ok(mut graph) = TEMPLATE_DEPS.write() {
+            graph.remove(&scoped_id);
+        }
+        return Err(e);
     }
 
     Ok(partials)
 }
 
-/// Render a template with variable substitution
+/// Register a template under the `"default"` site namespace (legacy compatibility wrapper).
+pub fn register_template(
+    id: &str,
+    content: &str,
+    config: &GNodeSettings,
+) -> IntegrationResult<Vec<String>> {
+    register_template_for_site("default", id, content, config)
+}
+
+/// Render an already-registered Tera template (`scoped_id`) with the 5-second timeout.
+fn render_registered_template_with_timeout(
+    scoped_id: &str,
+    display_id: &str,
+    variables: &Value,
+) -> IntegrationResult<String> {
+    let context = Context::from_serialize(variables).map_err(|e| {
+        IntegrationError::new(
+            IntegrationErrorKind::ScriptExecution,
+            format!("Failed to build template context: {}", e),
+        )
+    })?;
+
+    let template_key = scoped_id.to_string();
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        let result = TERA_ENGINE
+            .read()
+            .map_err(|e| TemplateError::SyntaxError(format!("Failed to acquire Tera read lock: {}", e)))
+            .and_then(|tera| {
+                tera.render(&template_key, &context).map_err(|e| {
+                    let error_msg = e.to_string();
+                    if error_msg.contains("variable") && error_msg.contains("not found") {
+                        TemplateError::UndefinedVariable(error_msg)
+                    } else if error_msg.contains("recursion") {
+                        TemplateError::ExecutionLimit(error_msg)
+                    } else {
+                        TemplateError::SyntaxError(error_msg)
+                    }
+                })
+            });
+        let _ = tx.send(result);
+    });
+
+    match rx.recv_timeout(Duration::from_secs(RENDER_TIMEOUT_SECS)) {
+        Ok(result) => result.map_err(IntegrationError::from),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(TemplateError::ExecutionLimit(format!(
+            "Template '{}' rendering exceeded {}s timeout",
+            display_id, RENDER_TIMEOUT_SECS
+        ))
+        .into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(TemplateError::ExecutionLimit(
+            "Template rendering thread panicked".to_string(),
+        )
+        .into()),
+    }
+}
+
+/// Render a template registered for `site_id` with variable substitution.
 ///
-/// Retrieves the template from ValKey (if not in Tera cache), builds a rendering context
-/// from the provided variables, and executes the template to produce output.
-///
-/// # Arguments
-///
-/// * `id` - Template identifier (previously registered)
-/// * `variables` - JSON object containing variables for interpolation
-/// * `config` - gNode configuration
-///
-/// # Returns
-///
-/// * `Ok(String)` - Rendered HTML output
-/// * `Err(IntegrationError)` - If template not found or rendering fails
-///
-/// # Security
-///
-/// - Variables are automatically HTML-escaped (e.g., `<script>` → `&lt;script&gt;`)
-/// - Use `{{ var | safe }}` filter to bypass escaping (logged as security event)
-/// - Rendering timeout: 5 seconds (prevents infinite loops)
-/// - Max recursion depth: 10 (prevents stack overflow)
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let html = render_template(
-///     "greeting",
-///     &json!({"name": "Alice", "age": 30}),
-///     &config
-/// )?;
-/// ```
-pub fn render_template(
+/// Looks up `site_id`'s template in Tera first, falling back to ValKey (`{site_id}:template:{id}`)
+/// on cache miss. Never reads or renders another site's template.
+pub fn render_template_for_site(
+    site_id: &str,
     id: &str,
     variables: &Value,
-    config: &GNodeSettings,
+    _config: &GNodeSettings,
 ) -> IntegrationResult<String> {
-    // Validate template ID
-    validate_template_id(id).map_err(IntegrationError::from)?;
+    let scoped_id = scoped_template_key(site_id, id).map_err(IntegrationError::from)?;
 
-    // Check if template exists in Tera engine, if not try to load from ValKey
     let template_exists = {
         let tera = TERA_ENGINE.read().map_err(|e| {
-            IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire Tera read lock: {}", e))
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire Tera read lock: {}", e),
+            )
         })?;
-        tera.templates.contains_key(id)
+        tera.templates.contains_key(&scoped_id)
     };
 
     if !template_exists {
-        // Try to load from ValKey
-        let template_key = format!("template:{}", id);
+        let template_key = valkey_template_key(site_id, id).map_err(IntegrationError::from)?;
         let content: Option<String> = with_connection(|conn| {
             redis::cmd("GET")
                 .arg(&template_key)
                 .query(conn)
                 .map_err(|e| {
-                    IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to retrieve template from ValKey: {}", e))
+                    IntegrationError::new(
+                        IntegrationErrorKind::ScriptExecution,
+                        format!("Failed to retrieve template from ValKey: {}", e),
+                    )
                 })
         })?;
 
         match content {
             Some(content) => {
-                // Register template (this also validates syntax)
-                register_template(id, &content, config)?;
+                register_template_in_memory_for_site(site_id, id, &content)?;
             }
             None => {
                 return Err(TemplateError::NotFound(id.to_string()).into());
@@ -505,49 +639,16 @@ pub fn render_template(
         }
     }
 
-    // Build rendering context
-    let context = Context::from_serialize(variables).map_err(|e| {
-        IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to build template context: {}", e))
-    })?;
+    render_registered_template_with_timeout(&scoped_id, id, variables)
+}
 
-    // Render template with timeout (P4AF001 fix)
-    // Clone what we need for the spawned thread
-    let template_id = id.to_string();
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let result = TERA_ENGINE.read().map_err(|e| {
-            TemplateError::SyntaxError(format!("Failed to acquire Tera read lock: {}", e))
-        }).and_then(|tera| {
-            tera.render(&template_id, &context).map_err(|e| {
-                let error_msg = e.to_string();
-                if error_msg.contains("variable") && error_msg.contains("not found") {
-                    TemplateError::UndefinedVariable(error_msg)
-                } else if error_msg.contains("recursion") {
-                    TemplateError::ExecutionLimit(error_msg)
-                } else {
-                    TemplateError::SyntaxError(error_msg)
-                }
-            })
-        });
-        let _ = tx.send(result);
-    });
-
-    // Wait for result with timeout
-    match rx.recv_timeout(Duration::from_secs(RENDER_TIMEOUT_SECS)) {
-        Ok(result) => result.map_err(IntegrationError::from),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            Err(TemplateError::ExecutionLimit(format!(
-                "Template '{}' rendering exceeded {}s timeout",
-                id, RENDER_TIMEOUT_SECS
-            )).into())
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err(TemplateError::ExecutionLimit(
-                "Template rendering thread panicked".to_string()
-            ).into())
-        }
-    }
+/// Render a template from the `"default"` site namespace (legacy compatibility wrapper).
+pub fn render_template(
+    id: &str,
+    variables: &Value,
+    config: &GNodeSettings,
+) -> IntegrationResult<String> {
+    render_template_for_site("default", id, variables, config)
 }
 
 /// Render a template string directly without registration
@@ -584,89 +685,72 @@ pub fn render_string(template: &str, variables: &Value) -> IntegrationResult<Str
     Ok(output)
 }
 
-/// Delete a template from Tera engine, ValKey, and topology
-///
-/// # Arguments
-///
-/// * `id` - Template identifier to delete
-/// * `config` - gNode configuration
-///
-/// # Returns
-///
-/// * `Ok(())` - Template deleted successfully
-/// * `Err(IntegrationError)` - If deletion fails
-pub fn delete_template(id: &str, _config: &GNodeSettings) -> IntegrationResult<()> {
-    validate_template_id(id).map_err(IntegrationError::from)?;
+/// Delete a template for `site_id` from Tera engine, `TEMPLATE_DEPS`, and ValKey.
+pub fn delete_template_for_site(
+    site_id: &str,
+    id: &str,
+    _config: &GNodeSettings,
+) -> IntegrationResult<()> {
+    let scoped_id = scoped_template_key(site_id, id).map_err(IntegrationError::from)?;
 
-    // Remove from Tera engine
     {
         let mut tera = TERA_ENGINE.write().map_err(|e| {
-            IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire Tera write lock: {}", e))
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire Tera write lock: {}", e),
+            )
         })?;
-        tera.templates.remove(id);
+        tera.templates.remove(&scoped_id);
+    }
+    if let Ok(mut graph) = TEMPLATE_DEPS.write() {
+        graph.remove(&scoped_id);
     }
 
-    // Remove from ValKey
-    let template_key = format!("template:{}", id);
-    let metadata_key = format!("template:{}:meta", id);
+    let template_key = valkey_template_key(site_id, id).map_err(IntegrationError::from)?;
+    let metadata_key = format!("{}:meta", template_key);
 
     with_connection(|conn| {
         redis::cmd("DEL")
             .arg(&[&template_key, &metadata_key])
             .query::<()>(conn)
             .map_err(|e| {
-                IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to delete template from ValKey: {}", e))
+                IntegrationError::new(
+                    IntegrationErrorKind::ScriptExecution,
+                    format!("Failed to delete template from ValKey: {}", e),
+                )
             })
     })?;
-
-    // Note: We intentionally do NOT remove from topology to preserve dependency history
-    // The topology maintains a record of what was registered, even if deleted
 
     Ok(())
 }
 
-/// Invalidate a template and all templates that depend on it (transitive closure)
-///
-/// Uses the template dependency graph to find all templates that transitively
-/// include the specified template. All found templates are removed from the Tera engine
-/// and their cached output is purged from ValKey.
-///
-/// # Arguments
-///
-/// * `template_id` - Template that changed
-/// * `config` - gNode configuration for cache operations
-///
-/// # Returns
-///
-/// Vector of all template IDs that were invalidated (including the original)
-///
-/// # Algorithm
-///
-/// 1. Get topology reference and lock
-/// 2. Build reverse dependency map (template → templates that include it)
-/// 3. DFS traversal to find all transitive dependents
-/// 4. Delete each dependent from Tera engine and cache
-///
-/// # Example
-///
-/// ```rust,ignore
-/// // If "header" is updated:
-/// // layout includes header
-/// // page includes layout
-/// let invalidated = invalidate_template("header", &config)?;
-/// // invalidated = ["header", "layout", "page"]
-/// ```
-pub fn invalidate_template(template_id: &str, _config: &GNodeSettings) -> IntegrationResult<Vec<String>> {
-    validate_template_id(template_id).map_err(IntegrationError::from)?;
+/// Delete a template from the `"default"` site namespace (legacy compatibility wrapper).
+pub fn delete_template(id: &str, config: &GNodeSettings) -> IntegrationResult<()> {
+    delete_template_for_site("default", id, config)
+}
+
+/// Compute and remove from Tera all templates in `site_id` that transitively depend on `template_id`.
+/// Returns `(scoped_keys, clean_template_ids)`.
+fn invalidate_in_memory_for_site(
+    site_id: &str,
+    template_id: &str,
+) -> IntegrationResult<(Vec<String>, Vec<String>)> {
+    let site = normalize_site_id(site_id).map_err(IntegrationError::from)?;
+    let scoped_root = scoped_template_key(site, template_id).map_err(IntegrationError::from)?;
+    let prefix = format!("{}__", site);
 
     let graph = TEMPLATE_DEPS.read().map_err(|e| {
-        IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire template-deps lock: {}", e))
+        IntegrationError::new(
+            IntegrationErrorKind::ScriptExecution,
+            format!("Failed to acquire template-deps lock: {}", e),
+        )
     })?;
 
-    // Build reverse dependency map: template_id -> [templates that include it]
     let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
-
     for (tmpl_id, deps) in graph.iter() {
+        if !tmpl_id.starts_with(&prefix) {
+            continue;
+        }
         for dep_template_id in deps {
             reverse_deps
                 .entry(dep_template_id.clone())
@@ -675,8 +759,7 @@ pub fn invalidate_template(template_id: &str, _config: &GNodeSettings) -> Integr
         }
     }
 
-    // Find all templates that transitively depend on this one (DFS)
-    let mut invalidated = Vec::new();
+    let mut invalidated_scoped = Vec::new();
     let mut visited = HashSet::new();
 
     fn dfs_dependents(
@@ -686,11 +769,9 @@ pub fn invalidate_template(template_id: &str, _config: &GNodeSettings) -> Integr
         result: &mut Vec<String>,
     ) {
         if !visited.insert(template_id.to_string()) {
-            return; // Already visited
+            return;
         }
-
         result.push(template_id.to_string());
-
         if let Some(dependents) = reverse_deps.get(template_id) {
             for dependent in dependents {
                 dfs_dependents(dependent, reverse_deps, visited, result);
@@ -698,61 +779,79 @@ pub fn invalidate_template(template_id: &str, _config: &GNodeSettings) -> Integr
         }
     }
 
-    dfs_dependents(template_id, &reverse_deps, &mut visited, &mut invalidated);
-
-    // Drop the template-deps lock before deletion operations
+    dfs_dependents(&scoped_root, &reverse_deps, &mut visited, &mut invalidated_scoped);
     drop(graph);
 
-    // Delete templates from Tera engine and cache
-    for id in &invalidated {
-        // Delete from Tera (best effort)
-        {
-            let mut tera = TERA_ENGINE.write().ok();
-            if let Some(ref mut t) = tera {
-                t.templates.remove(id);
-            }
+    if let Ok(mut tera) = TERA_ENGINE.write() {
+        for scoped in &invalidated_scoped {
+            tera.templates.remove(scoped);
         }
+    }
 
-        // Purge rendered output cache (if exists)
-        let cache_key = format!("template:{}:output", id);
+    let clean: Vec<String> = invalidated_scoped
+        .iter()
+        .map(|s| s.strip_prefix(&prefix).unwrap_or(s).to_string())
+        .collect();
+
+    Ok((invalidated_scoped, clean))
+}
+
+/// Invalidate a template and all templates within `site_id` that transitively depend on it.
+/// Never touches another site's templates or cache.
+pub fn invalidate_template_for_site(
+    site_id: &str,
+    template_id: &str,
+    _config: &GNodeSettings,
+) -> IntegrationResult<Vec<String>> {
+    let (_scoped, clean) = invalidate_in_memory_for_site(site_id, template_id)?;
+
+    for id in &clean {
+        let cache_key = format!(
+            "{}:output",
+            valkey_template_key(site_id, id).map_err(IntegrationError::from)?
+        );
         with_connection(|conn| {
-            redis::cmd("DEL")
-                .arg(&cache_key)
-                .query::<()>(conn)
-                .ok(); // Ignore errors for cache cleanup
+            redis::cmd("DEL").arg(&cache_key).query::<()>(conn).ok();
             Ok(())
         })?;
     }
 
-    Ok(invalidated)
+    Ok(clean)
 }
 
-/// List all registered templates
-///
-/// Uses SCAN instead of KEYS for O(1) per-iteration complexity (P2DF002 fix)
-pub fn list_templates(_config: &GNodeSettings) -> IntegrationResult<Vec<String>> {
+/// Invalidate a template in the `"default"` site namespace (legacy compatibility wrapper).
+pub fn invalidate_template(template_id: &str, config: &GNodeSettings) -> IntegrationResult<Vec<String>> {
+    invalidate_template_for_site("default", template_id, config)
+}
+
+/// List all registered templates for `site_id` (uses SCAN instead of KEYS).
+pub fn list_templates_for_site(site_id: &str, _config: &GNodeSettings) -> IntegrationResult<Vec<String>> {
+    let site = normalize_site_id(site_id).map_err(IntegrationError::from)?;
+    let prefix = format!("{{{}}}:template:", site);
+    let pattern = format!("{}*", prefix);
+
     with_connection(|conn| {
-        let pattern = "template:*";
         let mut template_ids = Vec::new();
         let mut cursor: u64 = 0;
 
-        // SCAN iteration - O(1) per iteration, doesn't block server
         loop {
             let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
                 .arg(cursor)
                 .arg("MATCH")
-                .arg(pattern)
+                .arg(&pattern)
                 .arg("COUNT")
                 .arg(100)
                 .query(conn)
                 .map_err(|e| {
-                    IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to scan templates: {}", e))
+                    IntegrationError::new(
+                        IntegrationErrorKind::ScriptExecution,
+                        format!("Failed to scan templates: {}", e),
+                    )
                 })?;
 
-            // Filter and collect template IDs
             for key in keys {
                 if !key.ends_with(":meta") && !key.ends_with(":output") {
-                    if let Some(id) = key.strip_prefix("template:") {
+                    if let Some(id) = key.strip_prefix(&prefix) {
                         template_ids.push(id.to_string());
                     }
                 }
@@ -768,50 +867,80 @@ pub fn list_templates(_config: &GNodeSettings) -> IntegrationResult<Vec<String>>
     })
 }
 
-/// Get template metadata
-pub fn get_template_metadata(id: &str, _config: &GNodeSettings) -> IntegrationResult<Value> {
-    validate_template_id(id).map_err(IntegrationError::from)?;
+/// List all registered templates in the `"default"` site namespace (legacy compatibility wrapper).
+pub fn list_templates(config: &GNodeSettings) -> IntegrationResult<Vec<String>> {
+    list_templates_for_site("default", config)
+}
 
-    let metadata_key = format!("template:{}:meta", id);
+/// Get template metadata for `site_id`.
+pub fn get_template_metadata_for_site(
+    site_id: &str,
+    id: &str,
+    _config: &GNodeSettings,
+) -> IntegrationResult<Value> {
+    let metadata_key = format!(
+        "{}:meta",
+        valkey_template_key(site_id, id).map_err(IntegrationError::from)?
+    );
 
     with_connection(|conn| {
         let metadata_str: Option<String> = redis::cmd("GET")
             .arg(&metadata_key)
             .query(conn)
             .map_err(|e| {
-                IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to get template metadata: {}", e))
+                IntegrationError::new(
+                    IntegrationErrorKind::ScriptExecution,
+                    format!("Failed to get template metadata: {}", e),
+                )
             })?;
 
         match metadata_str {
-            Some(json_str) => {
-                serde_json::from_str(&json_str).map_err(|e| {
-                    IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to parse metadata JSON: {}", e))
-                })
-            }
+            Some(json_str) => serde_json::from_str(&json_str).map_err(|e| {
+                IntegrationError::new(
+                    IntegrationErrorKind::ScriptExecution,
+                    format!("Failed to parse metadata JSON: {}", e),
+                )
+            }),
             None => Err(TemplateError::NotFound(id.to_string()).into()),
         }
     })
 }
 
-/// Get dependencies for a template from topology
-///
-/// # Arguments
-///
-/// * `template_id` - Template identifier
-///
-/// # Returns
-///
-/// Vector of template IDs that this template directly depends on (includes)
-pub fn get_template_dependencies(template_id: &str) -> IntegrationResult<Vec<String>> {
-    validate_template_id(template_id)?;
+/// Get template metadata from the `"default"` site namespace (legacy compatibility wrapper).
+pub fn get_template_metadata(id: &str, config: &GNodeSettings) -> IntegrationResult<Value> {
+    get_template_metadata_for_site("default", id, config)
+}
+
+/// Get direct include dependencies for a template owned by `site_id` (clean unprefixed IDs).
+pub fn get_template_dependencies_for_site(
+    site_id: &str,
+    template_id: &str,
+) -> IntegrationResult<Vec<String>> {
+    let site = normalize_site_id(site_id).map_err(IntegrationError::from)?;
+    let scoped_id = scoped_template_key(site, template_id).map_err(IntegrationError::from)?;
+    let prefix = format!("{}__", site);
 
     let graph = TEMPLATE_DEPS.read().map_err(|e| {
-        IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to acquire template-deps lock: {}", e))
+        IntegrationError::new(
+            IntegrationErrorKind::ScriptExecution,
+            format!("Failed to acquire template-deps lock: {}", e),
+        )
     })?;
 
-    let deps = graph.get(template_id).cloned().unwrap_or_default();
+    let deps = graph
+        .get(&scoped_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.strip_prefix(&prefix).unwrap_or(&s).to_string())
+        .collect();
 
     Ok(deps)
+}
+
+/// Get dependencies for a template in the `"default"` site namespace (legacy compatibility wrapper).
+pub fn get_template_dependencies(template_id: &str) -> IntegrationResult<Vec<String>> {
+    get_template_dependencies_for_site("default", template_id)
 }
 
 #[cfg(test)]
@@ -985,5 +1114,141 @@ mod tests {
         let err = TemplateError::NotFound("test".to_string());
         let integration_err: IntegrationError = err.into();
         assert!(integration_err.to_string().contains("Template not found"));
+    }
+
+    #[test]
+    fn two_sites_with_same_template_id_are_isolated() {
+        // Both site_a and site_b register a "header" partial and a "homepage" template
+        // using the exact same template IDs. Neither may see or overwrite the other's.
+        let (_, deps_a_hdr) = register_template_in_memory_for_site(
+            "site_a",
+            "header",
+            "<header>Site A Header</header>",
+        )
+        .expect("register site_a header");
+        assert!(deps_a_hdr.is_empty());
+
+        let (_, deps_b_hdr) = register_template_in_memory_for_site(
+            "site_b",
+            "header",
+            "<header>Site B Header</header>",
+        )
+        .expect("register site_b header");
+        assert!(deps_b_hdr.is_empty());
+
+        let (scoped_a, deps_a) = register_template_in_memory_for_site(
+            "site_a",
+            "homepage",
+            "{% include 'header' %}<main>A: {{ title }}</main>",
+        )
+        .expect("register site_a homepage");
+        assert_eq!(deps_a, vec!["header"]);
+
+        let (scoped_b, deps_b) = register_template_in_memory_for_site(
+            "site_b",
+            "homepage",
+            "{% include 'header' %}<main>B: {{ title }}</main>",
+        )
+        .expect("register site_b homepage");
+        assert_eq!(deps_b, vec!["header"]);
+
+        let html_a = render_registered_template_with_timeout(
+            &scoped_a,
+            "homepage",
+            &json!({"title": "Alpha"}),
+        )
+        .expect("render site_a homepage");
+        let html_b = render_registered_template_with_timeout(
+            &scoped_b,
+            "homepage",
+            &json!({"title": "Beta"}),
+        )
+        .expect("render site_b homepage");
+
+        assert_eq!(html_a, "<header>Site A Header</header><main>A: Alpha</main>");
+        assert_eq!(html_b, "<header>Site B Header</header><main>B: Beta</main>");
+
+        // Overwriting site_b's "homepage" leaves site_a's "homepage" untouched
+        register_template_in_memory_for_site(
+            "site_b",
+            "homepage",
+            "<main>B v2: {{ title }}</main>",
+        )
+        .expect("overwrite site_b homepage");
+
+        let html_a_after = render_registered_template_with_timeout(
+            &scoped_a,
+            "homepage",
+            &json!({"title": "Alpha"}),
+        )
+        .expect("render site_a after site_b overwrite");
+        assert_eq!(html_a_after, "<header>Site A Header</header><main>A: Alpha</main>");
+
+        let html_b_after = render_registered_template_with_timeout(
+            &scoped_b,
+            "homepage",
+            &json!({"title": "Beta"}),
+        )
+        .expect("render site_b after overwrite");
+        assert_eq!(html_b_after, "<main>B v2: Beta</main>");
+
+        // site_a cannot sneak into site_b's template via list-form or variable include
+        for evil in [
+            r#"{% include ["site_b__header"] %}"#,
+            "{%- include [ 'header' ] %}",
+            "{% include var %}",
+            r#"{% extends ["site_b__homepage"] %}"#,
+        ] {
+            assert!(
+                register_template_in_memory_for_site("site_a", "evil", evil).is_err(),
+                "expected refusal for {}",
+                evil
+            );
+        }
+
+        // site_a trying to include "site_b__header" as a literal resolves to "site_a__site_b__header" (not found)
+        let (scoped_cross, _) = register_template_in_memory_for_site(
+            "site_a",
+            "cross_probe",
+            "{% include 'site_b__header' %}",
+        )
+        .expect("syntax valid");
+        assert!(
+            render_registered_template_with_timeout(&scoped_cross, "cross_probe", &json!({})).is_err(),
+            "site_a must not be able to render site_b's header"
+        );
+    }
+
+    #[test]
+    fn site_scoped_invalidation_only_touches_own_site() {
+        register_template_in_memory_for_site("iso_a", "part", "A-part").unwrap();
+        register_template_in_memory_for_site("iso_a", "page", "{% include 'part' %}").unwrap();
+        register_template_in_memory_for_site("iso_b", "part", "B-part").unwrap();
+        register_template_in_memory_for_site("iso_b", "page", "{% include 'part' %}").unwrap();
+
+        let (_, invalidated) = invalidate_in_memory_for_site("iso_a", "part").unwrap();
+        assert!(invalidated.contains(&"part".to_string()));
+        assert!(invalidated.contains(&"page".to_string()));
+
+        // iso_a templates were evicted from Tera, iso_b templates are still present and renderable
+        let tera = TERA_ENGINE.read().unwrap();
+        assert!(!tera.templates.contains_key("iso_a__part"));
+        assert!(!tera.templates.contains_key("iso_a__page"));
+        assert!(tera.templates.contains_key("iso_b__part"));
+        assert!(tera.templates.contains_key("iso_b__page"));
+        drop(tera);
+
+        let html_b = render_registered_template_with_timeout("iso_b__page", "page", &json!({}))
+            .expect("iso_b page still renders");
+        assert_eq!(html_b, "B-part");
+    }
+
+    #[test]
+    fn site_scoped_keys_and_validation() {
+        assert_eq!(scoped_template_key("site_a", "homepage").unwrap(), "site_a__homepage");
+        assert_eq!(valkey_template_key("site_a", "homepage").unwrap(), "{site_a}:template:homepage");
+        assert_eq!(scoped_template_key("", "homepage").unwrap(), "default__homepage");
+        assert!(scoped_template_key("bad__site", "homepage").is_err());
+        assert!(scoped_template_key("bad:site", "homepage").is_err());
     }
 }

@@ -96,40 +96,21 @@ pub fn apply(stream_key: &str, command: &mut Command) -> Option<CommandResult> {
 
 const TEMPLATE_COMMANDS: [&str; 4] = ["template_fragment", "TEMPLATE_FRAGMENT", "render_template", "RENDER_TEMPLATE"];
 
-/// One template engine serves every site: a site's templates carry its name there, includes too,
-/// so a site neither overwrites nor renders another's.
+/// Template isolation lives natively in `template_renderer::*_for_site(site_id, ...)`, keyed by
+/// the daemon-stamped `site_id`. Here the guard enforces upfront that a tenant's template never
+/// uses list/dynamic include/extends/import forms (`{% include ["a", "b"] %}`), while preserving
+/// the caller's clean `template_id` (no double-prefixing).
 fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
     if !TEMPLATE_COMMANDS.contains(&command.command.as_str()) {
         return None;
     }
-    let p = command.parameters.as_object_mut()?;
-    if let Some(id) = p.get("template_id").and_then(Value::as_str).map(str::to_string) {
-        p.insert("template_id".into(), Value::String(owned_template_name(tenant, &id)));
-    }
-    if let Some(content) = p.get("content").and_then(Value::as_str).map(str::to_string) {
-        if names_a_template_otherwise(&content) {
+    let p = command.parameters.as_object()?;
+    if let Some(content) = p.get("content").and_then(Value::as_str) {
+        if crate::integration::template_renderer::names_a_template_otherwise(content) {
             return Some(format!("{} may name a template only as one quoted name", tenant));
         }
-        p.insert("content".into(), Value::String(own_includes(tenant, &content)));
     }
     None
-}
-
-/// Tera's list form, `{% include ["a", "b"] %}`, would pass names no rewrite sees.
-fn names_a_template_otherwise(content: &str) -> bool {
-    static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let tag = TAG.get_or_init(|| regex::Regex::new(r"\{%[-+]?\s*(?:include|extends|import)\b\s*(.?)").expect("a fixed pattern"));
-    tag.captures_iter(content).any(|c| !matches!(&c[1], "\"" | "'"))
-}
-
-fn owned_template_name(tenant: &str, id: &str) -> String {
-    format!("{}__{}", tenant, id)
-}
-
-fn own_includes(tenant: &str, content: &str) -> String {
-    static NAMED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let named = NAMED.get_or_init(|| regex::Regex::new(r#"(\{%-?\s*(?:include|extends|import)\s+)(["'])([^"']+)["']"#).expect("a fixed pattern"));
-    named.replace_all(content, |c: &regex::Captures| format!("{}{}{}{}", &c[1], &c[2], owned_template_name(tenant, &c[3]), &c[2])).into_owned()
 }
 
 #[cfg(test)]
@@ -206,15 +187,19 @@ mod tests {
 
     #[test]
     fn a_sites_templates_carry_its_name_includes_too() {
+        // Template commands keep their clean caller template_id (per-site scoping is performed
+        // natively by template_renderer::*_for_site using the daemon-stamped site_id), while
+        // non-literal include/extends/import forms are still refused at the guard.
         let mut c = Command { id: "1".into(), command: "template_fragment".into(),
             parameters: json!({"template_id": "home", "content": r#"{% include "head" %}{%- extends 'base' %}{{ x }}"#}),
-            site_id: "site_a".into(), node_id: "n".into(), timestamp: 0.0 };
+            site_id: "spoofed".into(), node_id: "n".into(), timestamp: 0.0 };
         assert!(apply("{site_a}:gnode:unified:production", &mut c).is_none());
-        assert_eq!(c.parameters["template_id"], "site_a__home");
-        assert_eq!(c.parameters["content"], r#"{% include "site_a__head" %}{%- extends 'site_a__base' %}{{ x }}"#);
+        assert_eq!(c.site_id, "site_a");
+        assert_eq!(c.parameters["template_id"], "home");
         let mut r = Command { command: "render_template".into(), parameters: json!({"template_id": "home"}), ..c.clone() };
         assert!(apply("{site_b}:gnode:unified:production", &mut r).is_none());
-        assert_eq!(r.parameters["template_id"], "site_b__home");
+        assert_eq!(r.site_id, "site_b");
+        assert_eq!(r.parameters["template_id"], "home");
         for evil in [r#"{% include ["site_b__home"] %}"#, "{%- include [ 'x' ] %}", "{%include x%}", "{% extends [\"x\"] %}"] {
             let mut e = Command { command: "template_fragment".into(), parameters: json!({"template_id": "t", "content": evil}), ..c.clone() };
             assert!(apply("{site_a}:gnode:unified:production", &mut e).is_some(), "{evil}");

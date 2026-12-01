@@ -219,10 +219,48 @@ pub fn handle_channel_open(
     }
 }
 
+/// Decide whether `caller_site` may close a direct channel described by `channel_info`.
+///
+/// Operators (commands arriving on a served constellation's own stream) may close any channel.
+/// A tenant site may close ONLY channels it opened itself (`source_site == caller_site`).
+/// Lookup failures, missing metadata, or an unknown caller always fail closed.
+pub(crate) fn authorize_channel_close(
+    caller_site: &str,
+    is_operator: bool,
+    channel_info: Result<&serde_json::Value, &str>,
+) -> Result<(), String> {
+    if is_operator {
+        return Ok(());
+    }
+    if caller_site.is_empty() {
+        return Err("Cannot verify channel ownership: caller site is unknown".to_string());
+    }
+    let info = channel_info
+        .map_err(|e| format!("Cannot verify channel ownership: {}", e))?;
+    if info.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = info
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Channel not found");
+        return Err(msg.to_string());
+    }
+    let ch_source = info
+        .get("source_site")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if ch_source.is_empty() {
+        return Err("Cannot verify channel ownership: channel has no owner".to_string());
+    }
+    if caller_site != ch_source {
+        return Err("Only the site that opened the channel may close it".to_string());
+    }
+    Ok(())
+}
+
 pub fn handle_channel_close(
     command: &Command,
     conn: &mut Connection,
-    _site_id: &str,
+    site_id: &str,
     debug_mode: bool,
 ) -> CommandResult {
     if debug_mode {
@@ -239,26 +277,29 @@ pub fn handle_channel_close(
         return CommandResult::error("Missing required parameter: channel_id");
     }
 
-    // Verify caller is a participant before closing
-    let source_site = if !command.site_id.is_empty() {
-        command.site_id.as_str()
+    // Authoritative caller comes from the stream's tenant tag (`site_id`), falling back to
+    // `command.site_id` only if `site_id` is empty. Served constellations act as operators.
+    let caller = if !site_id.is_empty() {
+        site_id
     } else {
-        ""
+        command.site_id.as_str()
     };
+    let is_operator = !caller.is_empty()
+        && crate::constellation::served()
+            .iter()
+            .any(|c| c.name == caller);
 
-    // Get channel info to verify participant
-    if !source_site.is_empty() {
-        match crate::integration::direct::get_channel_info(conn, ns, channel_id, false) {
-            Ok(info) => {
-                let ch_source = info.get("source_site").and_then(|v| v.as_str()).unwrap_or("");
-                let ch_target = info.get("target_site").and_then(|v| v.as_str()).unwrap_or("");
-                if source_site != ch_source && source_site != ch_target {
-                    return CommandResult::error("Only channel participants can close the channel");
-                }
-            },
-            Err(_) => {
-                // Channel might not exist — close will handle gracefully
+    if !is_operator {
+        let info = crate::integration::direct::get_channel_info(conn, ns, channel_id, false);
+        let verdict = match &info {
+            Ok(val) => authorize_channel_close(caller, false, Ok(val)),
+            Err(e) => {
+                let msg = e.to_string();
+                authorize_channel_close(caller, false, Err(&msg))
             }
+        };
+        if let Err(reason) = verdict {
+            return CommandResult::error(reason);
         }
     }
 
@@ -387,4 +428,142 @@ pub fn handle_channel_list_async<'a>(
             Err(e) => CommandResult::error(format!("Failed to get connection: {}", e)),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn site_a_cannot_close_site_b_channel() {
+        let info = json!({
+            "ok": true,
+            "channel_id": "ch_b1",
+            "source_site": "site_b",
+            "target_site": "site_a"
+        });
+        // Even though site_a is target_site, only the opener (source_site) may close it.
+        let err = authorize_channel_close("site_a", false, Ok(&info)).unwrap_err();
+        assert!(err.contains("opened the channel"), "unexpected error: {}", err);
+        assert!(!err.contains("site_b"), "must not leak channel owner in error");
+    }
+
+    #[test]
+    fn unrelated_site_cannot_close_channel() {
+        let info = json!({
+            "ok": true,
+            "channel_id": "ch_b1",
+            "source_site": "site_b",
+            "target_site": "site_c"
+        });
+        assert!(authorize_channel_close("site_a", false, Ok(&info)).is_err());
+    }
+
+    #[test]
+    fn site_can_close_own_channel() {
+        let info = json!({
+            "ok": true,
+            "channel_id": "ch_a1",
+            "source_site": "site_a",
+            "target_site": "site_b"
+        });
+        assert!(authorize_channel_close("site_a", false, Ok(&info)).is_ok());
+    }
+
+    #[test]
+    fn lookup_error_and_unknown_caller_fail_closed() {
+        let info = json!({
+            "ok": true,
+            "channel_id": "ch_b1",
+            "source_site": "site_b",
+            "target_site": "site_c"
+        });
+        assert!(authorize_channel_close("", false, Ok(&info)).is_err());
+        assert!(authorize_channel_close("site_a", false, Err("ValKey timeout")).is_err());
+        let missing = json!({"ok": false, "error": "Channel not found: ch_missing"});
+        assert!(authorize_channel_close("site_a", false, Ok(&missing)).is_err());
+    }
+
+    #[test]
+    fn operator_may_close_any_channel() {
+        let info = json!({
+            "ok": true,
+            "channel_id": "ch_b1",
+            "source_site": "site_b",
+            "target_site": "site_c"
+        });
+        assert!(authorize_channel_close("geodineum", true, Ok(&info)).is_ok());
+    }
+
+    /// End-to-end ValKey test (runs when GNODE_TEST_VALKEY_PORT is set):
+    /// loads gnode_direct.lua, opens a channel for site_b, verifies site_a is refused
+    /// (and the channel remains intact), then verifies site_b closes its own channel.
+    #[test]
+    fn valkey_e2e_site_a_cannot_close_site_b_channel() {
+        let Ok(port) = std::env::var("GNODE_TEST_VALKEY_PORT") else {
+            return;
+        };
+        let client = redis::Client::open(format!("redis://127.0.0.1:{}", port)).unwrap();
+        let mut conn = client.get_connection().unwrap();
+
+        let lua_path = concat!(env!("CARGO_MANIFEST_DIR"), "/functions/gnode_direct.lua");
+        let lua_src = std::fs::read_to_string(lua_path).expect("read gnode_direct.lua");
+        let _: String = redis::cmd("FUNCTION")
+            .arg("LOAD")
+            .arg("REPLACE")
+            .arg(&lua_src)
+            .query(&mut conn)
+            .expect("load gnode_direct.lua");
+
+        let ns = GNodeDaemon::get_topology_namespace();
+        let meta = json!({});
+        let opened = crate::integration::direct::provision_channel(
+            &mut conn,
+            ns,
+            "site_b",
+            "site_a",
+            "temporary",
+            300,
+            &meta,
+            "testing",
+            false,
+        )
+        .expect("provision channel");
+        let channel_id = opened
+            .get("channel_id")
+            .and_then(|v| v.as_str())
+            .expect("channel_id")
+            .to_string();
+
+        // Site A tries to close Site B's channel -> MUST be refused
+        let close_cmd = Command {
+            id: "cmd-a".to_string(),
+            command: "channel_close".to_string(),
+            parameters: json!({ "channel_id": channel_id }),
+            timestamp: 0.0,
+            site_id: "site_a".to_string(),
+            node_id: "test-node".to_string(),
+        };
+        let res_a = handle_channel_close(&close_cmd, &mut conn, "site_a", false);
+        assert_ne!(res_a.status, "ok", "site_a should not be allowed to close site_b's channel");
+
+        // Verify channel is still open
+        let still_there =
+            crate::integration::direct::get_channel_info(&mut conn, ns, &channel_id, false)
+                .expect("info after refused close");
+        assert_eq!(still_there.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        // Site B closes its own channel -> MUST succeed
+        let close_cmd_b = Command {
+            id: "cmd-b".to_string(),
+            command: "channel_close".to_string(),
+            parameters: json!({ "channel_id": channel_id }),
+            timestamp: 0.0,
+            site_id: "site_b".to_string(),
+            node_id: "test-node".to_string(),
+        };
+        let res_b = handle_channel_close(&close_cmd_b, &mut conn, "site_b", false);
+        assert_eq!(res_b.status, "ok", "site_b should close its own channel: {:?}", res_b.error);
+    }
 }
