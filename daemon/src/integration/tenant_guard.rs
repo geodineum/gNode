@@ -9,18 +9,41 @@ use crate::integration::handlers::types::CommandResult;
 use log::warn;
 use serde_json::Value;
 
-const REGISTER: [&str; 3] = ["register_service", "registerService", "REGISTER_SERVICE"];
-const DEREGISTER: [&str; 3] = ["deregister_service", "deregisterService", "DEREGISTER_SERVICE"];
+// Rules name commands in their canonical spelling (see `canonical`): the dispatcher accepts every spelling a
+// handler registers, so a rule keyed on one spelling let the others through (`TOPO_DELETE`, `REGISTER_FORMAT`).
+const REGISTER: [&str; 1] = ["register_service"];
+const DEREGISTER: [&str; 1] = ["deregister_service"];
 const EDGE_WRITE: [&str; 2] = ["topology_edge_add", "topology_edge_remove"];
 const CHANNEL_OPERATOR: [&str; 6] = ["channel_open", "direct_provision", "channel_info", "channel_list", "direct_info", "direct_list"];
-const STREAM_READ: [&str; 8] = ["stream_info", "STREAM_INFO", "stream_group_info", "STREAM_GROUP_INFO", "stream_consumer_info", "STREAM_CONSUMER_INFO", "stream_pending", "STREAM_PENDING"];
-const DISCOVER_ENDPOINTS: [&str; 3] = ["discover_with_endpoints", "DISCOVER_WITH_ENDPOINTS", "service_endpoints"];
+const STREAM_READ: [&str; 4] = ["stream_info", "stream_group_info", "stream_consumer_info", "stream_pending"];
+const DISCOVER_ENDPOINTS: [&str; 2] = ["discover_with_endpoints", "service_endpoints"];
 
 fn text<'a>(p: &'a Value, k: &str) -> &'a str { p.get(k).and_then(Value::as_str).unwrap_or("") }
 
+/// The one spelling a rule is written in: lower case, a camelCase capital starting a new `_` word.
+/// `registerService`, `REGISTER_SERVICE` and `register_service` are one command to the guard.
+pub fn canonical(command: &str) -> String {
+    let mut out = String::with_capacity(command.len() + 4);
+    let mut after_lower = false;
+    for ch in command.chars() {
+        if ch.is_ascii_uppercase() {
+            if after_lower {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            after_lower = false;
+        } else {
+            out.push(ch);
+            after_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    out
+}
+
 /// Why `tenant` may not run this command, if it may not. Pure, so a test can read every rule.
 pub fn refusal(tenant: &str, command: &str, p: &Value) -> Option<String> {
-    let c = command;
+    let canon = canonical(command);
+    let c = canon.as_str();
     if REGISTER.contains(&c) {
         let id = text(p, "id");
         if id != tenant {
@@ -60,7 +83,7 @@ pub fn refusal(tenant: &str, command: &str, p: &Value) -> Option<String> {
     } else if c == "register_format" || c == "rf" {
         return Some(format!("{} may not register a format: formats are shared, and the operator's", tenant));
     } else if c.starts_with("topo_") || c.starts_with("registry_") || c.starts_with("cross_") {
-        return Some(format!("{} may not use {}: named topologies are shared, and the operator's", tenant, c));
+        return Some(format!("{} may not use {}: named topologies are shared, and the operator's", tenant, command));
     }
     None
 }
@@ -94,14 +117,14 @@ pub fn apply(stream_key: &str, command: &mut Command) -> Option<CommandResult> {
     None
 }
 
-const TEMPLATE_COMMANDS: [&str; 4] = ["template_fragment", "TEMPLATE_FRAGMENT", "render_template", "RENDER_TEMPLATE"];
+const TEMPLATE_COMMANDS: [&str; 2] = ["template_fragment", "render_template"];
 
 /// Template isolation lives natively in `template_renderer::*_for_site(site_id, ...)`, keyed by
 /// the daemon-stamped `site_id`. Here the guard enforces upfront that a tenant's template never
 /// uses list/dynamic include/extends/import forms (`{% include ["a", "b"] %}`), while preserving
 /// the caller's clean `template_id` (no double-prefixing).
 fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
-    if !TEMPLATE_COMMANDS.contains(&command.command.as_str()) {
+    if !TEMPLATE_COMMANDS.contains(&canonical(&command.command).as_str()) {
         return None;
     }
     let p = command.parameters.as_object()?;
@@ -124,7 +147,7 @@ mod tests {
     fn a_tenant_registers_only_itself_and_never_routing_facts() {
         assert!(!refused("register_service", json!({"id": "site_a", "shape": "site", "axes": {}})));
         assert!(!refused("register_service", json!({"id": "site_a", "holds": [], "constellation": null})));
-        for alias in REGISTER {
+        for alias in ["register_service", "registerService", "REGISTER_SERVICE"] {
             assert!(refused(alias, json!({"id": "site_b"})), "{alias} took another id");
         }
         assert!(refused("register_service", json!({})));
@@ -146,7 +169,7 @@ mod tests {
     fn a_tenant_deregisters_only_itself() {
         assert!(!refused("deregister_service", json!({"service_id": "site_a"})));
         assert!(!refused("deregister_service", json!({"id": "site_a"})));
-        for alias in DEREGISTER {
+        for alias in ["deregister_service", "deregisterService", "DEREGISTER_SERVICE"] {
             assert!(refused(alias, json!({"service_id": "site_b"})));
             assert!(refused(alias, json!({"id": "aesir-solutions"})));
         }
@@ -175,6 +198,52 @@ mod tests {
         assert!(refused("discover_with_endpoints", json!({"endpoint_registry": "{site_b}:gnode:endpoints"})));
         for c in ["topo_create", "topo_delete", "topo_map_entity", "registry_get", "cross_union"] {
             assert!(refused(c, json!({"name": "x"})));
+        }
+    }
+
+    #[test]
+    fn a_rule_holds_for_every_spelling_of_its_command() {
+        assert_eq!(canonical("registerService"), "register_service");
+        assert_eq!(canonical("REGISTER_SERVICE"), "register_service");
+        assert_eq!(canonical("TOPO_DELETE"), "topo_delete");
+        assert_eq!(canonical("topoMapEntity"), "topo_map_entity");
+        for c in ["TOPO_DELETE", "TOPO_CREATE", "TOPO_MAP_ENTITY", "topoDelete", "REGISTRY_GET", "registryRemove", "CROSS_UNION"] {
+            assert!(refused(c, json!({"name": "deps", "confirm": "CONFIRM"})), "{c}");
+        }
+        for c in ["REGISTER_FORMAT", "registerFormat", "CHANNEL_OPEN", "directProvision"] {
+            assert!(refused(c, json!({})), "{c}");
+        }
+        assert!(refused("STREAM_PENDING", json!({"stream": "{site_b}:gnode:unified:production"})));
+        assert!(refused("DISCOVER_WITH_ENDPOINTS", json!({"endpoint_registry": "{site_b}:gnode:endpoints"})));
+        assert!(refused("serviceEndpoints", json!({"endpoint_registry": "{site_b}:gnode:endpoints"})));
+        assert!(refused("TOPOLOGY_EDGE_ADD", json!({"from": "gCore", "to": "site_a"})));
+        assert!(!refused("TOPOLOGY_STATUS", json!({})));
+        let c = Command { id: "1".into(), command: "TEMPLATE_FRAGMENT".into(),
+            parameters: json!({"template_id": "t", "content": r#"{% include ["site_b__home"] %}"#}),
+            site_id: "site_a".into(), node_id: "n".into(), timestamp: 0.0 };
+        for spelling in ["TEMPLATE_FRAGMENT", "templateFragment", "renderTemplate"] {
+            let mut e = Command { command: spelling.into(), ..c.clone() };
+            assert!(apply("{site_a}:gnode:unified:production", &mut e).is_some(), "{spelling}");
+        }
+    }
+
+    #[test]
+    fn every_token_the_daemon_accepts_meets_the_rule_of_its_command() {
+        // The dispatcher's own inventory, signed extensions included when they are compiled in: whatever
+        // spelling a handler registers, a guarded command is refused in it.
+        let registry = crate::integration::command_handler::CommandHandlerRegistry::new();
+        let inventory = registry.command_inventory();
+        let tokens: Vec<&str> = inventory["tokens"].as_array().expect("tokens").iter().filter_map(Value::as_str).collect();
+        assert!(tokens.contains(&"REGISTER_SERVICE"), "the inventory is the dispatcher's");
+        let hostile = json!({"id": "site_b", "service_id": "site_b", "from": "site_b", "name": "deps", "confirm": "CONFIRM",
+            "stream": "{site_b}:gnode:unified:production", "endpoint_registry": "{site_b}:gnode:endpoints"});
+        let guarded = |c: &str| REGISTER.contains(&c) || DEREGISTER.contains(&c) || EDGE_WRITE.contains(&c)
+            || CHANNEL_OPERATOR.contains(&c) || STREAM_READ.contains(&c) || DISCOVER_ENDPOINTS.contains(&c)
+            || c == "register_format" || c == "rf" || c.starts_with("topo_") || c.starts_with("registry_") || c.starts_with("cross_");
+        for t in &tokens {
+            if guarded(&canonical(t)) {
+                assert!(refused(t, hostile.clone()), "{t} is accepted by the dispatcher and passed the guard");
+            }
         }
     }
 
