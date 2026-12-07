@@ -273,6 +273,45 @@ server.register_function{
     description = 'Sets hash field with metric tracking'
 }
 
+-- Register hash field delete function (used by SecurityManager::revokeAPIKey, etc.)
+server.register_function{
+    function_name = 'GNODE_HASH_HDEL',
+    callback = function(keys, args)
+        if #keys < 1 then
+            return server.error_reply("Key required")
+        end
+        if not args[1] then
+            return server.error_reply("Field required")
+        end
+        if not args[2] then
+            return server.error_reply("Site ID required")
+        end
+
+        local key = keys[1]
+        local field = args[1]
+        local site_id = args[2]
+
+        local start_time = server.call('TIME')[1]
+        local start_us = start_time * 1000000 + server.call('TIME')[2]
+
+        local deleted = server.call('HDEL', key, field)
+
+        local end_time = server.call('TIME')[1]
+        local end_us = end_time * 1000000 + server.call('TIME')[2]
+        local latency = end_us - start_us
+
+        track_metric(site_id, 'hash_dels', 1, {
+            key = key,
+            field = field,
+            deleted = deleted > 0,
+            latency = latency
+        })
+
+        return deleted
+    end,
+    description = 'Deletes a hash field with metric tracking'
+}
+
 -- Register list push function (mirroring CacheScriptsHashOperations::LPUSH)
 server.register_function{
     function_name = 'GNODE_HASH_LPUSH',
