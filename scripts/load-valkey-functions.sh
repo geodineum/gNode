@@ -241,19 +241,15 @@ if [ "$PING_RESULT" != "PONG" ]; then
 fi
 echo "Connection OK."
 
-echo "Testing FUNCTION LOAD support..."
-TESTFUNC='#!lua name=testlib
-
-redis.register_function("TEST_HELLO", function() return "Hello!" end)'
-TEST_RESULT=$(echo "$TESTFUNC" | valkey_exec_stdin FUNCTION LOAD 2>&1)
+echo "Testing ValKey Functions support..."
+TEST_RESULT=$(valkey_exec FUNCTION LIST 2>&1)
 if [ $? -ne 0 ]; then
     echo "This ValKey instance doesn't support functions!"
     echo "Error: $TEST_RESULT"
     echo "ValKey 7.2+ is required."
     exit 1
 fi
-valkey_exec FUNCTION DELETE testlib >/dev/null 2>&1
-echo "FUNCTION LOAD OK."
+echo "ValKey Functions OK."
 echo ""
 
 # ---------------------------------------------------------------------------

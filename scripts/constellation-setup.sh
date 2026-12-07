@@ -810,19 +810,13 @@ expand_node() {
     master_ep="$(detect_public_endpoint)"
 
     local cred_dir="/etc/geodineum/credentials"
+    # Never distribute the master's shared valkey_daemon.password to joined nodes:
+    # gnode_daemon holds FUNCTION LOAD rights on the master's ValKey.
     local daemon_pw="" replica_pw=""
-    [[ -r "${cred_dir}/valkey_daemon.password" ]]  && daemon_pw="$(cat "${cred_dir}/valkey_daemon.password")"
     [[ -r "${cred_dir}/valkey_replica.password" ]] && replica_pw="$(cat "${cred_dir}/valkey_replica.password")"
 
-    # Per-node ValKey identity. Every daemon sharing one `gnode_daemon` login
-    # means the master cannot tell one worker from another — no attribution,
-    # no per-node scoping, and no basis for authorising anything a node asks
-    # for. Mint this node its own user of the same daemon tier.
-    #
-    # Grants come from the rule the installer wrote when it provisioned
-    # gnode_daemon, never from a copy kept here, minus the Lua library writes
-    # (acl-tiers.sh): the libraries are shared by every constellation on the
-    # ValKey and the master loads them.
+    # Per-node ValKey identity (mandatory). Mint this node its own user of the
+    # daemon tier minus Lua library writes (acl-tiers.sh: -function|load/delete/flush/restore).
     local node_user="gnode_node_$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
     local node_pw="" acl_rule_file="/etc/geodineum/components/gnode-daemon/acl-daemon-tier.rule"
     local admin_pwfile="${cred_dir}/valkey.password"
@@ -832,27 +826,28 @@ expand_node() {
     # shellcheck source=acl-tiers.sh
     source "${SCRIPT_DIR}/acl-tiers.sh"
     [[ -r "$acl_rule_file" ]] && node_tier="$(acl_node_tier "$acl_rule_file")"
-    if [[ -n "$node_tier" && -r "$admin_pwfile" ]]; then
-        node_pw="$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
-        # Unquoted on purpose: the tier is whitespace-separated ACL tokens
-        # that must arrive as separate arguments.
-        # valkey-cli exits 0 on server errors, so match the reply, not $?.
-        # shellcheck disable=SC2086
-        _acl_out="$(REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" \
-            ACL SETUSER "$node_user" resetpass ">${node_pw}" $node_tier 2>&1)"
-        if [[ "$_acl_out" == "OK" ]]; then
-            REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" ACL SAVE >/dev/null 2>&1 || true
-            log_success "Minted per-node ValKey identity: ${node_user}"
-        else
-            log_warning "Could not mint ${node_user} (server said: ${_acl_out}) — the worker will fall back to the shared gnode_daemon login."
-            node_pw=""
-        fi
-    else
-        log_warning "Daemon-tier ACL rule or admin credential unreadable — no per-node identity minted."
-        log_warning "  rule: ${acl_rule_file}"
-        log_warning "  This master predates per-node identities; re-run the installer to write the rule."
+    if [[ -z "$node_tier" || ! -r "$admin_pwfile" ]]; then
+        log_error "Cannot enroll '${name}': daemon-tier ACL rule or admin credential unreadable."
+        log_error "  rule: ${acl_rule_file}"
+        log_error "  Refusing to emit a bundle with the shared gnode_daemon password."
+        return 1
     fi
-    [[ -z "$node_pw" ]] && node_user=""
+
+    node_pw="$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
+    # Unquoted on purpose: the tier is whitespace-separated ACL tokens
+    # that must arrive as separate arguments.
+    # valkey-cli exits 0 on server errors, so match the reply, not $?.
+    # shellcheck disable=SC2086
+    _acl_out="$(REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" \
+        ACL SETUSER "$node_user" resetpass ">${node_pw}" $node_tier 2>&1)"
+    if [[ "$_acl_out" == "OK" ]]; then
+        REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" ACL SAVE >/dev/null 2>&1 || true
+        log_success "Minted per-node ValKey identity: ${node_user}"
+    else
+        log_error "Cannot enroll '${name}': failed to mint ${node_user} (server said: ${_acl_out})."
+        log_error "  Refusing to fall back to the shared gnode_daemon credential."
+        return 1
+    fi
 
     # What the node needs to know to serve the same constellations as this master.
     local constellations
