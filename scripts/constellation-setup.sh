@@ -838,8 +838,11 @@ expand_node() {
     # that must arrive as separate arguments.
     # valkey-cli exits 0 on server errors, so match the reply, not $?.
     # shellcheck disable=SC2086
+    # '#<sha256>' rather than '>plaintext': the plaintext would sit in valkey-cli's
+    # argv, readable by any local user in /proc/<pid>/cmdline. printf is a builtin,
+    # so the password reaches sha256sum on stdin only.
     _acl_out="$(REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" \
-        ACL SETUSER "$node_user" resetpass ">${node_pw}" $node_tier 2>&1)"
+        ACL SETUSER "$node_user" resetpass "#$(printf '%s' "$node_pw" | sha256sum | cut -d' ' -f1)" $node_tier 2>&1)"
     if [[ "$_acl_out" == "OK" ]]; then
         REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" ACL SAVE >/dev/null 2>&1 || true
         log_success "Minted per-node ValKey identity: ${node_user}"

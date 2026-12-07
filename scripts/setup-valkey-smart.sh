@@ -180,7 +180,8 @@ test_valkey_connection() {
     fi
 
     if [ -n "$password" ]; then
-        timeout 2 $CLI_CMD -h "$host" -p "$port" -a "$password" ping > /dev/null 2>&1
+        # In the environment, not argv (-a): /proc/<pid>/cmdline is readable by every local user.
+        REDISCLI_AUTH="$password" timeout 2 $CLI_CMD -h "$host" -p "$port" --no-auth-warning ping > /dev/null 2>&1
     else
         timeout 2 $CLI_CMD -h "$host" -p "$port" ping > /dev/null 2>&1
     fi
@@ -274,7 +275,7 @@ configure_existing_auth() {
 
             if [ -z "$config_file" ]; then
                 log_warn "Could not find ValKey config file"
-                log_info "You may need to manually add: requirepass $password"
+                log_info "You may need to manually add: requirepass <the password saved to $VALKEY_PASSWORD_FILE>"
                 return 1
             fi
 
@@ -285,7 +286,13 @@ configure_existing_auth() {
 
             # Update or add requirepass
             if grep -q "^requirepass" "$config_file"; then
-                sudo sed -i "s/^requirepass .*/requirepass $password/" "$config_file"
+                # The password goes in on stdin: as a sed expression it sat in the argv of both
+                # sudo and sed, readable by any local user in /proc/<pid>/cmdline. The rewrite
+                # goes through the same inode, so the file keeps its owner and mode.
+                printf '%s\n' "$password" | sudo bash -c 'IFS= read -r pw; out=""
+                    while IFS= read -r l || [[ -n "$l" ]]; do
+                        [[ "$l" =~ ^requirepass ]] && l="requirepass $pw"; out+="$l"$'"'"'\n'"'"'
+                    done < "$1"; printf "%s" "$out" > "$1"' _ "$config_file"
             else
                 echo "requirepass $password" | sudo tee -a "$config_file" > /dev/null
             fi

@@ -239,9 +239,9 @@ step_valkey_setup() {
         # Check if ValKey is accessible
         if [ -f "$SCRIPT_DIR/.gnode/valkey.password" ]; then
             VALKEY_PASSWORD=$(cat "$SCRIPT_DIR/.gnode/valkey.password")
-            if docker exec valkey valkey-cli -a "$VALKEY_PASSWORD" PING 2>/dev/null | grep -q "PONG"; then
+            if REDISCLI_AUTH="$VALKEY_PASSWORD" docker exec -e REDISCLI_AUTH valkey valkey-cli --no-auth-warning PING 2>/dev/null | grep -q "PONG"; then
                 print_success "ValKey is accessible (Docker)"
-            elif valkey-cli -a "$VALKEY_PASSWORD" PING 2>/dev/null | grep -q "PONG"; then
+            elif REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli --no-auth-warning PING 2>/dev/null | grep -q "PONG"; then
                 print_success "ValKey is accessible (Native)"
             else
                 print_error "ValKey is not accessible"
@@ -279,9 +279,9 @@ step_valkey_setup() {
     # Verify ValKey is accessible
     if [ -f "$SCRIPT_DIR/.gnode/valkey.password" ]; then
         VALKEY_PASSWORD=$(cat "$SCRIPT_DIR/.gnode/valkey.password")
-        if docker exec valkey valkey-cli -a "$VALKEY_PASSWORD" PING 2>/dev/null | grep -q "PONG"; then
+        if REDISCLI_AUTH="$VALKEY_PASSWORD" docker exec -e REDISCLI_AUTH valkey valkey-cli --no-auth-warning PING 2>/dev/null | grep -q "PONG"; then
             print_success "ValKey connection verified (Docker)"
-        elif valkey-cli -a "$VALKEY_PASSWORD" PING 2>/dev/null | grep -q "PONG"; then
+        elif REDISCLI_AUTH="$VALKEY_PASSWORD" valkey-cli --no-auth-warning PING 2>/dev/null | grep -q "PONG"; then
             print_success "ValKey connection verified (Native)"
         else
             print_warning "ValKey connection could not be verified"

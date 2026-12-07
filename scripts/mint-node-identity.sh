@@ -85,7 +85,11 @@ NODE_PW="$(head -c 32 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
 # valkey-cli exits 0 even when the server rejects the command, so the reply
 # is checked rather than the exit status.
 # shellcheck disable=SC2086
-SETOUT="$(vk ACL SETUSER "$USER_NAME" resetpass ">${NODE_PW}" $NODE_TIER 2>&1)"
+# '#<sha256>' rather than '>plaintext': the plaintext would sit in valkey-cli's argv,
+# readable by any local user in /proc/<pid>/cmdline. printf is a builtin, so the
+# password reaches sha256sum on stdin only.
+# shellcheck disable=SC2086
+SETOUT="$(vk ACL SETUSER "$USER_NAME" resetpass "#$(printf '%s' "$NODE_PW" | sha256sum | cut -d' ' -f1)" $NODE_TIER 2>&1)"
 if [ "$SETOUT" != "OK" ]; then
     echo "FATAL: ACL SETUSER ${USER_NAME} rejected by the server:" >&2
     echo "       ${SETOUT}" >&2
