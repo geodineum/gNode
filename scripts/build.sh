@@ -77,10 +77,14 @@ for _cand in "$GEODINEUM_LIB/bootstrap-loader.sh" \
              "/opt/geodineum/Geodineum/lib/bootstrap-loader.sh"; do
     [[ -r "$_cand" ]] && { _loader="$_cand"; break; }
 done
-if [[ -n "$_loader" ]]; then
+_bootstrap_file="${GEODINEUM_BOOTSTRAP_FILE:-/etc/geodineum/bootstrap.env}"
+if [[ -n "$_loader" && -r "$_bootstrap_file" ]]; then
     # shellcheck source=/usr/local/lib/geodineum/bootstrap-loader.sh
     source "$_loader"
     load_bootstrap_disk_tier
+elif [[ -n "$_loader" ]]; then
+    echo "INFO: ${_bootstrap_file} is not readable by $(id -un); building without" >&2
+    echo "      disk-tier config — not required for cargo build." >&2
 else
     echo "WARNING: bootstrap-loader.sh not found (looked in $GEODINEUM_LIB and" >&2
     echo "         /opt/geodineum/Geodineum/lib); building without disk-tier" >&2
