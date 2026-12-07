@@ -12,7 +12,8 @@
 --   - Multi-node determinism (Q32.32 guarantees identical bucket keys)
 --   - Zero daemon state (crash recovery is instant)
 --   - Single source of truth (ValKey holds everything)
---   - O(1) lookups via ValKey Hash/Set operations
+--   - Lookup by id is O(1) (Hash/Set). GNODE_TOPO_QUERY is not: it costs the smallest candidate set among its
+--     constraints (one index each) times the constraints, plus the result; never O(1) for a query that returns k.
 --
 -- ============================================================================
 -- FIELD ABBREVIATIONS (bandwidth optimization - every byte counts)
@@ -1372,10 +1373,31 @@ server.register_function{
     end
 }
 
+-- A score against a ZRANGEBYSCORE bound pair as ValKey reads it: a number, -inf/+inf, '(' for exclusive.
+local function bound(b, is_lo)
+    b = tostring(b)
+    local excl = string.sub(b, 1, 1) == '('
+    if excl then b = string.sub(b, 2) end
+    local v
+    if b == '-inf' then v = -math.huge elseif b == '+inf' or b == 'inf' then v = math.huge else v = tonumber(b) end
+    return v, excl
+end
+local function in_bounds(score, lo, hi)
+    local s = tonumber(score); if not s then return false end
+    local l, lx = bound(lo, true); local h, hx = bound(hi, false)
+    if not l or not h then return false end
+    if (lx and s <= l) or (not lx and s < l) then return false end
+    if (hx and s >= h) or (not hx and s > h) then return false end
+    return true
+end
+
 -- GNODE_TOPO_QUERY tk | layer_lo layer_hi filters_json [opts_json]
 -- filters: { axes: { name: [lo, hi] }, facets: { name: [any-of] }, absent: [name] }; opts: { limit }
 -- absent: entities that declare none of these axes or colours (an entity whose shape lacks the axis declares none).
--- The layer range drives; every other constraint is one index lookup per candidate; survivors decode.
+-- Planned: every constraint is an index, counted first (ZCOUNT for a range, SCARD per colour value); the smallest
+-- drives and the others are one lookup per candidate; survivors decode. The layer range used to drive always, so a
+-- narrow axis or colour still walked the whole layer (5.8 / 26 / 228 ms at 1k / 10k / 100k entities). Results keep
+-- the layer index's order (layer score, then id) and `limit` takes the first ones in it, whichever index drove.
 server.register_function{
     function_name = 'GNODE_TOPO_QUERY', flags = { 'no-writes' },
     callback = function(keys, args)
@@ -1386,20 +1408,53 @@ server.register_function{
         local opts = {}
         if args[4] and args[4] ~= '' then local ok2; ok2, opts = pcall(cjson.decode, args[4]); if not ok2 then return server.error_reply('opts must be JSON') end end
         local limit = tonumber(opts.limit) or 0
-        local ids = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', args[1], args[2])
-        local keep = {}
+        local lo, hi = args[1], args[2]
+        local facets = {}
+        for facet, vals in pairs(filt.facets or {}) do facets[facet] = type(vals) == 'table' and vals or { vals } end
+        -- Plan: the constraint with the fewest candidates drives.
+        local drive, drive_name, drive_n = 'layer', nil, server.call('ZCOUNT', tk .. ':ix:layer', lo, hi)
+        for axis, r in pairs(filt.axes or {}) do
+            local n = server.call('ZCOUNT', tk .. ':ix:' .. axis, r[1], r[2])
+            if n < drive_n then drive, drive_name, drive_n = 'axis', axis, n end
+        end
+        for facet, vals in pairs(facets) do
+            local n = 0
+            for _, v in ipairs(vals) do n = n + server.call('SCARD', tk .. ':c:' .. facet .. ':' .. v) end
+            if n < drive_n then drive, drive_name, drive_n = 'facet', facet, n end
+        end
+        local ids
+        if drive == 'layer' then
+            ids = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', lo, hi)
+        elseif drive == 'axis' then
+            local r = filt.axes[drive_name]
+            ids = server.call('ZRANGEBYSCORE', tk .. ':ix:' .. drive_name, r[1], r[2])
+        else
+            local sets = {}
+            for _, v in ipairs(facets[drive_name]) do sets[#sets + 1] = tk .. ':c:' .. drive_name .. ':' .. v end
+            ids = #sets > 0 and server.call('SUNION', unpack(sets)) or {}
+        end
+        local keep, layer_of = {}, {}
         for _, id in ipairs(ids) do
             local pass = true
-            for axis, r in pairs(filt.axes or {}) do
-                local s = server.call('ZSCORE', tk .. ':ix:' .. axis, id)
-                if not s or tonumber(s) < tonumber(r[1]) or tonumber(s) > tonumber(r[2]) then pass = false; break end
+            if drive ~= 'layer' then
+                local ls = server.call('ZSCORE', tk .. ':ix:layer', id)
+                if not ls or not in_bounds(ls, lo, hi) then pass = false else layer_of[id] = tonumber(ls) end
             end
             if pass then
-                for facet, vals in pairs(filt.facets or {}) do
-                    if type(vals) ~= 'table' then vals = { vals } end
-                    local any = false
-                    for _, v in ipairs(vals) do if server.call('SISMEMBER', tk .. ':c:' .. facet .. ':' .. v, id) == 1 then any = true; break end end
-                    if not any then pass = false; break end
+                for axis, r in pairs(filt.axes or {}) do
+                    if not (drive == 'axis' and axis == drive_name) then
+                        local s = server.call('ZSCORE', tk .. ':ix:' .. axis, id)
+                        if not s or tonumber(s) < tonumber(r[1]) or tonumber(s) > tonumber(r[2]) then pass = false; break end
+                    end
+                end
+            end
+            if pass then
+                for facet, vals in pairs(facets) do
+                    if not (drive == 'facet' and facet == drive_name) then
+                        local any = false
+                        for _, v in ipairs(vals) do if server.call('SISMEMBER', tk .. ':c:' .. facet .. ':' .. v, id) == 1 then any = true; break end end
+                        if not any then pass = false; break end
+                    end
                 end
             end
             if pass and type(filt.absent) == 'table' and #filt.absent > 0 then
@@ -1410,7 +1465,18 @@ server.register_function{
                     end
                 end
             end
-            if pass then keep[#keep + 1] = id; if limit > 0 and #keep >= limit then break end end
+            if pass then
+                keep[#keep + 1] = id
+                -- In layer order already only when the layer drove; otherwise sort first, then cut.
+                if drive == 'layer' and limit > 0 and #keep >= limit then break end
+            end
+        end
+        if drive ~= 'layer' then
+            table.sort(keep, function(a, b)
+                if layer_of[a] ~= layer_of[b] then return layer_of[a] < layer_of[b] end
+                return a < b
+            end)
+            if limit > 0 and #keep > limit then for i = #keep, limit + 1, -1 do keep[i] = nil end end
         end
         local out = {}
         if #keep > 0 then for _, r in ipairs(hmget_all(tk .. ':entities', keep)) do if r then out[#out + 1] = r end end end
