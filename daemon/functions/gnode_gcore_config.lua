@@ -77,6 +77,21 @@ local function build_default_config_key(manager)
 end
 
 -- Bump version counter for invalidation tracking.
+-- The shared default layer, read so that a caller whose ACL does not cover it (a tenant site holds only
+-- {site}:*) gets nothing from it instead of an error. A plain server.call aborted the whole read: the
+-- trait caught that and the manager ran on its built-in defaults, its own {site} settings unread, with no
+-- trace anywhere. server.pcall leaves the ACL deciding; only the failure mode changes.
+local function default_hget(manager, key)
+    local v = server.pcall('HGET', build_default_config_key(manager), key)
+    if type(v) == 'table' and v.err then return nil end
+    return v
+end
+local function default_hgetall(manager)
+    local v = server.pcall('HGETALL', build_default_config_key(manager))
+    if type(v) == 'table' and v.err then return {} end
+    return v
+end
+
 local function bump_version(config_key)
     server.call('INCR', config_key .. ':version')
 end
@@ -126,9 +141,8 @@ server.register_function{
             return value
         end
 
-        -- 2. Global default
-        local default_key = build_default_config_key(manager)
-        value = server.call('HGET', default_key, key)
+        -- 2. Global default (absent, not an error, where the caller may not read it)
+        value = default_hget(manager, key)
         if value then
             track_mgr_metric(site_id, manager, 'get_hit_default')
             return value
@@ -163,12 +177,11 @@ server.register_function{
         local site_id = args[1]
         local manager = args[2]
 
-        local default_key = build_default_config_key(manager)
         local site_key = build_config_key(site_id, manager)
 
-        -- Start with global defaults
+        -- Start with global defaults (none where the caller may not read them)
         local merged = {}
-        local default_pairs = server.call('HGETALL', default_key)
+        local default_pairs = default_hgetall(manager)
         for i = 1, #default_pairs, 2 do
             merged[default_pairs[i]] = default_pairs[i + 1]
         end
