@@ -1392,7 +1392,9 @@ local function in_bounds(score, lo, hi)
 end
 
 -- GNODE_TOPO_QUERY tk | layer_lo layer_hi filters_json [opts_json]
--- filters: { axes: { name: [lo, hi] }, facets: { name: [any-of] }, absent: [name] }; opts: { limit }
+-- filters: { axes: { name: [lo, hi] }, facets: { name: [any-of] }, absent: [name] }; opts: { limit, private, own }
+-- private: layer intervals [[lo, hi], ...] whose records only their own entity sees (a tenant's view: other tenants'
+-- sites and apps); own: the entity asking. Applied before `limit`, so a tenant still gets `limit` records it may see.
 -- absent: entities that declare none of these axes or colours (an entity whose shape lacks the axis declares none).
 -- Planned: every constraint is an index, counted first (ZCOUNT for a range, SCARD per colour value); the smallest
 -- drives and the others are one lookup per candidate; survivors decode. The layer range used to drive always, so a
@@ -1408,6 +1410,8 @@ server.register_function{
         local opts = {}
         if args[4] and args[4] ~= '' then local ok2; ok2, opts = pcall(cjson.decode, args[4]); if not ok2 then return server.error_reply('opts must be JSON') end end
         local limit = tonumber(opts.limit) or 0
+        local private = type(opts.private) == 'table' and #opts.private > 0 and opts.private or nil
+        local own = tostring(opts.own or '')
         local lo, hi = args[1], args[2]
         local facets = {}
         for facet, vals in pairs(filt.facets or {}) do facets[facet] = type(vals) == 'table' and vals or { vals } end
@@ -1423,7 +1427,12 @@ server.register_function{
             if n < drive_n then drive, drive_name, drive_n = 'facet', facet, n end
         end
         local ids
-        if drive == 'layer' then
+        local layer_of = {}
+        if drive == 'layer' and private then
+            local flat = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', lo, hi, 'WITHSCORES')
+            ids = {}
+            for i = 1, #flat, 2 do ids[#ids + 1] = flat[i]; layer_of[flat[i]] = flat[i + 1] end
+        elseif drive == 'layer' then
             ids = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', lo, hi)
         elseif drive == 'axis' then
             local r = filt.axes[drive_name]
@@ -1433,12 +1442,17 @@ server.register_function{
             for _, v in ipairs(facets[drive_name]) do sets[#sets + 1] = tk .. ':c:' .. drive_name .. ':' .. v end
             ids = #sets > 0 and server.call('SUNION', unpack(sets)) or {}
         end
-        local keep, layer_of = {}, {}
+        local keep = {}
         for _, id in ipairs(ids) do
             local pass = true
             if drive ~= 'layer' then
                 local ls = server.call('ZSCORE', tk .. ':ix:layer', id)
                 if not ls or not in_bounds(ls, lo, hi) then pass = false else layer_of[id] = tonumber(ls) end
+            end
+            if pass and private and id ~= own then
+                for _, iv in ipairs(private) do
+                    if in_bounds(layer_of[id], iv[1], iv[2]) then pass = false; break end
+                end
             end
             if pass then
                 for axis, r in pairs(filt.axes or {}) do

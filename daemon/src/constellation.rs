@@ -145,10 +145,14 @@ impl Constellation {
 
     /// Records of every entity in the layer interval of `shape_or_layer` that passes the filters.
     pub fn query(&self, conn: &mut redis::Connection, shape_or_layer: &str, filters: &Filters, limit: usize) -> Result<Vec<serde_json::Value>> {
+        self.query_with(conn, shape_or_layer, filters, &serde_json::json!({ "limit": limit }))
+    }
+
+    /// `query` with GNODE_TOPO_QUERY's options as given (`limit`, and `private`/`own` for a tenant's view).
+    pub fn query_with(&self, conn: &mut redis::Connection, shape_or_layer: &str, filters: &Filters, opts: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
         let (lo, hi) = layer_interval(shape_or_layer).map_err(GeometricError::InvalidState)?;
         let f = serde_json::to_string(filters).map_err(GeometricError::Json)?;
-        let opts = serde_json::json!({ "limit": limit }).to_string();
-        let raw: Vec<String> = self.fcall(conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &f, &opts])?;
+        let raw: Vec<String> = self.fcall(conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &f, &opts.to_string()])?;
         raw.iter().map(|r| serde_json::from_str(r).map_err(GeometricError::Json)).collect()
     }
 

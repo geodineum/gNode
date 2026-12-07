@@ -322,12 +322,31 @@ fn discover_reply(records: Vec<Value>, layer: &str, c: &Constellation) -> Comman
     CommandResult::success(json!({ "total_matches": results.len(), "results": results, "layer": layer, "topology_key": c.key(), "lookup": "index" }))
 }
 
+/// The shapes a tenant registers itself as (tenant_guard: site, web, app, headless). Another tenant's record
+/// of one of these is not a tenant's to see.
+const TENANT_SHAPES: [&str; 2] = ["3.1", "3.2"];
+
+/// GNODE_TOPO_QUERY options for a discovery by `site_id`. The operator (a served constellation's own tag)
+/// sees every record. A tenant sees the providers and other entities the operator's manifest registers, and
+/// its own records, but no other tenant's site or app: those carried every tenant's url, name, active gCore
+/// managers and PHP version to every other tenant (11-05). The cut is made inside the query, before `limit`.
+pub fn discover_opts(site_id: &str, limit: usize) -> Value {
+    if crate::constellation::served().iter().any(|c| c.name == site_id) {
+        return json!({ "limit": limit });
+    }
+    let private: Vec<[String; 2]> = TENANT_SHAPES.iter()
+        .filter_map(|s| layer_interval(s).ok())
+        .map(|(lo, hi)| [lo.to_string(), hi.to_string()])
+        .collect();
+    json!({ "limit": limit, "private": private, "own": site_id })
+}
+
 pub fn discover(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
     let Some(schema) = schema() else { return CommandResult::error("topology schema not loaded") };
     let c = &crate::constellation::for_entity(conn, site_id);
     let p: DiscoverParams = match serde_json::from_value(params) { Ok(p) => p, Err(e) => return CommandResult::error(format!("Invalid parameters: {}", e)) };
     let (layer, f) = match plan_discover(schema, &p) { Ok(x) => x, Err(e) => return CommandResult::error(e) };
-    match c.query(conn, &layer, &f, p.limit) {
+    match c.query_with(conn, &layer, &f, &discover_opts(site_id, p.limit)) {
         Ok(records) => discover_reply(records, &layer, c),
         Err(e) => CommandResult::error(format!("Discovery refused: {}", e)),
     }
@@ -340,7 +359,7 @@ pub async fn discover_async(conn: &mut AsyncConnection, site_id: &str, params: V
     let (layer, f) = match plan_discover(schema, &p) { Ok(x) => x, Err(e) => return CommandResult::error(e) };
     let (lo, hi) = layer_interval(&layer).unwrap();
     let filters = serde_json::to_string(&f).unwrap_or_default();
-    let opts = json!({ "limit": p.limit }).to_string();
+    let opts = discover_opts(site_id, p.limit).to_string();
     let raw: redis::RedisResult<Vec<String>> = fcall(&c.key(), "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &filters, &opts]).query_async(conn).await;
     match raw {
         Ok(rs) => discover_reply(rs.iter().filter_map(|r| serde_json::from_str(r).ok()).collect(), &layer, c),
@@ -352,6 +371,20 @@ pub async fn discover_async(conn: &mut AsyncConnection, site_id: &str, params: V
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_tenant_discovers_without_other_tenants_sites_the_operator_sees_all() {
+        let t = discover_opts("site_a", 5);
+        assert_eq!(t["own"], "site_a");
+        assert_eq!(t["limit"], 5);
+        let private: Vec<(String, String)> = t["private"].as_array().unwrap().iter()
+            .map(|iv| (iv[0].as_str().unwrap().to_string(), iv[1].as_str().unwrap().to_string())).collect();
+        let want: Vec<(String, String)> = ["3.1", "3.2"].iter()
+            .map(|s| { let (lo, hi) = layer_interval(s).unwrap(); (lo.to_string(), hi.to_string()) }).collect();
+        assert_eq!(private, want, "sites and apps (what a tenant may register as) are private to their owner");
+        let op = discover_opts(crate::daemon::GNodeDaemon::get_topology_namespace(), 5);
+        assert!(op.get("private").is_none() && op.get("own").is_none(), "the served constellation's own tag sees every record");
+    }
 
     fn schema() -> TopologySchema {
         TopologySchema::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("config/topology_schema.yaml")).unwrap()
@@ -605,7 +638,7 @@ pub fn discover_ids(conn: &mut redis::Connection, site_id: &str, params: &Value)
     let p: DiscoverIdsParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid parameters: {}", e))?;
     let (layer, f) = plan_ids(&p)?;
     let c = crate::constellation::for_entity(conn, site_id);
-    let mut ids: Vec<String> = c.query(conn, &layer, &f, p.limit).map_err(|e| e.to_string())?
+    let mut ids: Vec<String> = c.query_with(conn, &layer, &f, &discover_opts(site_id, p.limit)).map_err(|e| e.to_string())?
         .iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
     ids.sort();
     Ok(ids)
@@ -617,7 +650,7 @@ pub async fn discover_ids_async(conn: &mut AsyncConnection, site_id: &str, param
     let c = crate::constellation::for_entity_async(conn, site_id).await;
     let (lo, hi) = layer_interval(&layer)?;
     let filters = serde_json::to_string(&f).unwrap_or_default();
-    let opts = json!({ "limit": p.limit }).to_string();
+    let opts = discover_opts(site_id, p.limit).to_string();
     let raw: Vec<String> = fcall(&c.key(), "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &filters, &opts]).query_async(conn).await.map_err(|e| e.to_string())?;
     let mut ids: Vec<String> = raw.iter().filter_map(|r| serde_json::from_str::<Value>(r).ok()).filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
     ids.sort();

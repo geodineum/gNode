@@ -218,7 +218,8 @@ The caller of a command is the stream it was read from; `ss` is what the caller 
 - `stream_*`: only its own streams. `endpoint_registry`: only its own.
 - `channel_open`, `direct_provision`, `channel_info`, `channel_list`, `register_format`, `topo_*`, `registry_*`, `cross_*`: refused.
 - Handlers get the tenant as their site, so CMS content and assets are `{tenant}:*`. Template ids and their includes are stored as `<tenant>__<id>`.
-- A reply with `_rr` is carried home only when the daemon forwarded that correlation id to the stream's owner, for that origin (`{ns}:gnode:relay:grant:<origin>:<id>`, a week).
+- A reply with `_rr` is carried home only when the daemon forwarded that correlation id to the stream's owner, for that origin (`{ns}:gnode:relay:grant:<origin>:<id>`). The grant is spent when its one answer is carried home; an unanswered command's grant lapses after a week.
+- Discovery (`discover`, `discover_with_endpoints`) answers a tenant with the operator-registered entities and its own records, never another tenant's site or app record (layers 3.1, 3.2: url, name, gCore managers, PHP version); the served constellation's own tag sees every record.
 - Templates have no `get_env`.
 
 `GNODE_TOPO_GEN tk` is the constellation's generation: it moves on every change a reader would see, never on reads or routing counters.

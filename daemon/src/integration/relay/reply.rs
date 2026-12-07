@@ -48,7 +48,10 @@ use std::collections::HashMap;
 /// a slow poller. Correlation ids are UUIDs, so a long-lived key cannot be
 /// picked up by a later request.
 const RELAYED_REPLY_TTL_SECS: usize = 300;
-/// A relayed command may run most of a day (gFlow's CPU inference); its answer stays welcome for a week.
+/// A relayed command may run most of a day (gFlow's CPU inference; a node may declare a longer
+/// max_duration), so an unanswered command's grant waits a week. Once its one answer is carried home the
+/// grant is gone (`deliver_service_reply`): it used to stay a week after every relay, letting the target
+/// answer the same id again every time the 300 s duplicate marker lapsed.
 const REPLY_GRANT_TTL_SECS: u64 = 604_800;
 const MAX_CORRELATION_ID: usize = 128;
 
@@ -221,13 +224,19 @@ pub fn grant_reply(conn: &mut Connection, correlation_id: &str, target_site: &st
 }
 
 /// `_rr` is written by whoever wrote the entry: a reply is carried home only for a command the
-/// daemon itself forwarded to this stream's owner, to this origin.
-fn reply_was_asked_for(conn: &mut Connection, read_from: &str, fields: &HashMap<String, String>, reply_stream: &str) -> bool {
-    let Some(id) = fields.get("ri").or_else(|| fields.get("id")).map(String::as_str).filter(|s| !s.is_empty()) else { return false };
-    let Some(replier) = crate::config::site_of_stream_key(read_from) else { return false };
-    let Some(key) = reply_grant_key(reply_stream, id) else { return false };
-    let grant: Option<String> = redis::cmd("GET").arg(key).query(conn).unwrap_or(None);
-    grant_matches(grant.as_deref(), replier, reply_stream)
+/// daemon itself forwarded to this stream's owner, to this origin. The grant's key when it is.
+fn reply_was_asked_for(conn: &mut Connection, read_from: &str, fields: &HashMap<String, String>, reply_stream: &str) -> Option<String> {
+    let id = fields.get("ri").or_else(|| fields.get("id")).map(String::as_str).filter(|s| !s.is_empty())?;
+    let replier = crate::config::site_of_stream_key(read_from)?;
+    let key = reply_grant_key(reply_stream, id)?;
+    let grant: Option<String> = redis::cmd("GET").arg(&key).query(conn).unwrap_or(None);
+    grant_matches(grant.as_deref(), replier, reply_stream).then_some(key)
+}
+
+/// The grant was used: its one answer is home. Deleted only after delivery and only by its rightful
+/// replier, so another party naming the same id cannot burn it before the real answer arrives.
+fn spend_grant(conn: &mut Connection, key: &str) {
+    let _: redis::RedisResult<i64> = redis::cmd("DEL").arg(key).query(conn);
 }
 
 fn grant_matches(grant: Option<&str>, replier: &str, reply_stream: &str) -> bool {
@@ -251,10 +260,15 @@ pub fn deliver_service_reply(
         Some(s) if !s.is_empty() => s,
         _ => return false,
     };
-    if !reply_was_asked_for(conn, read_from, fields, reply_stream) {
-        warn!("Refused a reply on {read_from} naming {reply_stream}: this daemon sent that party no such command");
+    let Some(grant) = reply_was_asked_for(conn, read_from, fields, reply_stream) else {
+        if already_delivered(conn, reply_stream, fields) {
+            // The other consumer group read the same reply and carried it home first.
+            debug!("Reply on {read_from} for {reply_stream} was already carried home");
+        } else {
+            warn!("Refused a reply on {read_from} naming {reply_stream}: this daemon sent that party no such command, or it was answered already");
+        }
         return false;
-    }
+    };
 
     let site = match origin_site_from_reply_stream(reply_stream) {
         Some(s) => s,
@@ -315,9 +329,19 @@ pub fn deliver_service_reply(
         }
     };
 
-    forward_to_origin_stream(conn, reply_stream, site, request_id, fields, debug_mode);
+    let forwarded = forward_to_origin_stream(conn, reply_stream, site, request_id, fields, debug_mode);
+    if keyed || forwarded {
+        spend_grant(conn, &grant);
+    }
 
     keyed
+}
+
+/// The duplicate marker `forward_to_origin_stream` leaves for 300 s: the reply was carried home.
+fn already_delivered(conn: &mut Connection, reply_stream: &str, fields: &HashMap<String, String>) -> bool {
+    let id = fields.get("ri").or_else(|| fields.get("id")).map(String::as_str).filter(|s| !s.is_empty());
+    let (Some(site), Some(id)) = (origin_site_from_reply_stream(reply_stream), id) else { return false };
+    redis::cmd("EXISTS").arg(format!("{{{site}}}:res:{id}:fwd")).query::<i64>(conn).unwrap_or(0) == 1
 }
 
 /// Put the reply on the origin's unified stream as well — the durable half.
@@ -346,7 +370,7 @@ fn forward_to_origin_stream(
     request_id: &str,
     fields: &HashMap<String, String>,
     debug_mode: bool,
-) {
+) -> bool {
     // Exactly-once, cheaply. Both consumer groups (`gnode-daemon` and
     // `gnode-workers`) read every entry, so both reach this function for the
     // same reply. A duplicated SET is one key; a duplicated XADD is two stream
@@ -365,7 +389,7 @@ fn forward_to_origin_stream(
         if debug_mode {
             debug!("Reply {request_id} already forwarded to {reply_stream} — skipping duplicate");
         }
-        return;
+        return true;
     }
 
     // `_rr` MUST NOT survive the hop. The daemon reads the origin's stream too;
@@ -385,13 +409,17 @@ fn forward_to_origin_stream(
         .arg(&pairs)
         .query::<String>(conn)
     {
-        Ok(msg_id) => info!("Forwarded relayed reply {request_id} to {reply_stream} ({msg_id})"),
+        Ok(msg_id) => {
+            info!("Forwarded relayed reply {request_id} to {reply_stream} ({msg_id})");
+            true
+        }
         Err(e) => {
             // Release the claim: the reply was not actually forwarded, so the
             // other group should be allowed to try rather than inheriting a
             // marker that says the job is done.
             let _ = redis::cmd("DEL").arg(&marker).query::<i64>(conn);
             warn!("Failed to forward relayed reply {request_id} to {reply_stream}: {e}");
+            false
         }
     }
 }

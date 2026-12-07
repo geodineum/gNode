@@ -37,7 +37,8 @@ end
 return n" 1 "$TK" "$1" "$2" >/dev/null
 }
 
-# The layer-driven scan this query used before the planner: the reference.
+# The layer-driven scan this query used before the planner: the reference. With opts.private, an entity whose layer
+# lies in one of those intervals passes only if it is opts.own (a tenant's view of discovery), checked before limit.
 REF='
 local tk = KEYS[1]
 local filt = cjson.decode(ARGV[3]); local opts = (ARGV[4] and ARGV[4] ~= "") and cjson.decode(ARGV[4]) or {}
@@ -46,10 +47,14 @@ local ids = server.call("ZRANGEBYSCORE", tk .. ":ix:layer", ARGV[1], ARGV[2])
 local keep = {}
 for _, id in ipairs(ids) do
   local pass = true
-  for axis, r in pairs(filt.axes or {}) do
+  if type(opts.private) == "table" and id ~= tostring(opts.own or "") then
+    local ls = tonumber(server.call("ZSCORE", tk .. ":ix:layer", id))
+    for _, iv in ipairs(opts.private) do if ls >= tonumber(iv[1]) and ls <= tonumber(iv[2]) then pass = false; break end end
+  end
+  if pass then for axis, r in pairs(filt.axes or {}) do
     local s = server.call("ZSCORE", tk .. ":ix:" .. axis, id)
     if not s or tonumber(s) < tonumber(r[1]) or tonumber(s) > tonumber(r[2]) then pass = false; break end
-  end
+  end end
   if pass then for facet, vals in pairs(filt.facets or {}) do
     if type(vals) ~= "table" then vals = { vals } end
     local any = false
@@ -88,7 +93,11 @@ with open(sys.argv[1], 'w') as f:
             if random.random() < .3: fc['region'] = random.choice([['eu'], 'us', ['eu', 'us'], []])
             if fc: flt['facets'] = fc
         if random.random() < .2: flt['absent'] = random.sample(['a2', 'rare', 'cap', 'a1'], random.choice([1, 2]))
-        opts = json.dumps({'limit': random.choice([0, 1, 5, 50])}) if random.random() < .5 else ''
+        o = {'limit': random.choice([0, 1, 5, 50])} if random.random() < .5 else {}
+        if random.random() < .35:
+            # A tenant's view: layers 3 and 7 are private to their own entity; sometimes the asker is one of them.
+            o['private'] = [['3', '3'], ['7', '7']]; o['own'] = random.choice(['e%d' % random.randint(1, 3000), 'nobody'])
+        opts = json.dumps(o) if o else ''
         f.write('\t'.join([lo, hi, json.dumps(flt), opts]) + '\n')
 PY
 diffs=0; n=0; nonempty=0

@@ -46,7 +46,7 @@ CALLER := stream read from, never `ss` | constellation tag = operator, unrestric
 TENANT_MAY := register/deregister self (site|app; no holds peers on constellation) | edges from self | own streams, own endpoint registry
 TENANT_REFUSED := channel_open direct_provision channel_info channel_list register_format topo_* registry_* cross_*
 SCOPE := handlers get the tenant as site → CMS `{tenant}:*`; templates `<tenant>__<id>`, includes too; no get_env
-REPLY := `_rr` honoured only with `{ns}:gnode:relay:grant:<origin>:<id>` = forwarded to this stream's owner, for this origin (a week)
+REPLY := `_rr` honoured only with `{ns}:gnode:relay:grant:<origin>:<id>` = forwarded to this stream's owner, for this origin; spent by its one answer, unanswered lapses in a week · DISCOVER(tenant) := operator-registered + own records, other tenants' 3.1/3.2 cut inside GNODE_TOPO_QUERY (opts.private/own) before limit
 GEN := GNODE_TOPO_GEN moves on changes a reader sees, not reads or routing counters
 PROOF := tests/tenant-guard/attack.sh, tests/pickup-latency/compare.sh
 

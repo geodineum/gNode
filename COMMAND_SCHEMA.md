@@ -193,7 +193,7 @@ Source: `daemon/src/integration/handlers/geometric.rs`. One query on the one top
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
-| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, absent?: [axis or colour], limit?: int = 0 (no limit)}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata, health, load}], layer, topology_key, lookup: "index"}` | `absent` keeps entities that declare none of the names; unknown axes, colours and words are errors |
+| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, absent?: [axis or colour], limit?: int = 0 (no limit)}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata, health, load}], layer, topology_key, lookup: "index"}` | A tenant's results hold the operator-registered entities and its own records, never another tenant's site or app (layers 3.1, 3.2), cut before `limit`; the served constellation's own tag sees all. `absent` keeps entities that declare none of the names; unknown axes, colours and words are errors |
 | `geometric_discover_range` | `GEOMETRIC_DISCOVER_RANGE` | the same | the same | The same query, kept as a name |
 
 ---

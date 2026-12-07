@@ -127,7 +127,22 @@ if ($got !== null) {
     $ans = false; $end = microtime(true) + 4;
     while ($ans === false && microtime(true) < $end) { $ans = $r->get("{site_1}:res:$rid"); usleep(50000); }
     $check('control: the provider\'s real answer gets home', is_string($ans) && strpos($ans, 'svc') !== false);
+    usleep(300000);
+    $check('the grant is spent once its answer is home', !$r->exists("{geodineum}:gnode:relay:grant:site_1:$rid"));
+    // The 300 s duplicate marker lapses; the provider answers the same command again.
+    $r->del("{site_1}:res:$rid", "{site_1}:res:$rid:fwd");
+    $r->xAdd($on, '*', ['t' => 'r', 'ri' => $rid, 'st' => 'ok', 'r' => '{"who":"replayed"}', '_rr' => $got['_rr']]);
+    usleep(800000);
+    $replayed = strpos(json_encode($r->xRevRange($got['_rr'], '+', '-', 10)), 'replayed') !== false;
+    $check('a second answer to the same command is not carried home', $r->get("{site_1}:res:$rid") === false && !$replayed);
 }
+
+// ---- discovery: a tenant sees the providers and itself, not another tenant's site --------------
+$ids = fn (array $a) => array_map(fn ($x) => $x['service_id'] ?? null, $a['reply']['result']['results'] ?? []);
+$d2 = $ids($send('site_2', 'discover', ['layer' => '3', 'limit' => 0]));
+$check("discovery shows no other tenant's site (its url, name, managers, PHP version)", !in_array('site_1', $d2, true));
+$check('control: discovery still shows the operator\'s provider', in_array('svc', $d2, true));
+$check('control: a site discovers its own record', in_array('site_1', $ids($send('site_1', 'discover', ['layer' => '3', 'limit' => 0])), true));
 
 // ---- shared CMS state ------------------------------------------------------------------------
 $s1 = $send('site_1', 'template_fragment', ['template_id' => 'home', 'content' => 'mine {{ a }}', 'variables' => (object)[], 'ttl' => 600]);
