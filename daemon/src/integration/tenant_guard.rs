@@ -117,20 +117,50 @@ pub fn apply(stream_key: &str, command: &mut Command) -> Option<CommandResult> {
     None
 }
 
-const TEMPLATE_COMMANDS: [&str; 2] = ["template_fragment", "render_template"];
+const TEMPLATE_COMMANDS: [&str; 5] = [
+    "template_fragment",
+    "render_template",
+    "serve_fragment",
+    "delete_template",
+    "invalidate_template",
+];
 
-/// Template isolation lives natively in `template_renderer::*_for_site(site_id, ...)`, keyed by
-/// the daemon-stamped `site_id`. Here the guard enforces upfront that a tenant's template never
-/// uses list/dynamic include/extends/import forms (`{% include ["a", "b"] %}`), while preserving
-/// the caller's clean `template_id` (no double-prefixing).
+fn owned_template_name(tenant: &str, id: &str) -> String {
+    format!("{}__{}", tenant, id)
+}
+
+/// Scope every tenant's template IDs and literal `include`/`extends`/`import`
+/// targets with `{tenant}__` at the daemon guard boundary.
+///
+/// This guarantees cross-tenant template isolation even when a signed CMS
+/// extension calls the legacy un-scoped `register_template`/`render_template`
+/// wrappers (audit #1), while also refusing non-literal include forms and
+/// double-underscore namespace spoofing.
 fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
     if !TEMPLATE_COMMANDS.contains(&canonical(&command.command).as_str()) {
         return None;
     }
-    let p = command.parameters.as_object()?;
-    if let Some(content) = p.get("content").and_then(Value::as_str) {
-        if crate::integration::template_renderer::names_a_template_otherwise(content) {
+    let p = command.parameters.as_object_mut()?;
+    if let Some(id) = p.get("template_id").and_then(Value::as_str).map(str::to_string) {
+        if id.contains("__") {
+            return Some(format!(
+                "{} may not use '__' in template_id {:?}",
+                tenant, id
+            ));
+        }
+        p.insert("template_id".into(), Value::String(owned_template_name(tenant, &id)));
+    }
+    if let Some(content) = p.get("content").and_then(Value::as_str).map(str::to_string) {
+        if crate::integration::template_renderer::names_a_template_otherwise(&content) {
             return Some(format!("{} may name a template only as one quoted name", tenant));
+        }
+        match crate::integration::template_renderer::rewrite_site_includes(tenant, &content) {
+            Ok(rewritten) => {
+                p.insert("content".into(), Value::String(rewritten));
+            }
+            Err(e) => {
+                return Some(format!("{} invalid template include: {}", tenant, e));
+            }
         }
     }
     None
@@ -256,19 +286,22 @@ mod tests {
 
     #[test]
     fn a_sites_templates_carry_its_name_includes_too() {
-        // Template commands keep their clean caller template_id (per-site scoping is performed
-        // natively by template_renderer::*_for_site using the daemon-stamped site_id), while
-        // non-literal include/extends/import forms are still refused at the guard.
+        // Guard scopes template_id and literal include/extends/import targets to the
+        // daemon-stamped tenant so even signed legacy CMS handlers cannot cross tenants.
         let mut c = Command { id: "1".into(), command: "template_fragment".into(),
             parameters: json!({"template_id": "home", "content": r#"{% include "head" %}{%- extends 'base' %}{{ x }}"#}),
             site_id: "spoofed".into(), node_id: "n".into(), timestamp: 0.0 };
         assert!(apply("{site_a}:gnode:unified:production", &mut c).is_none());
         assert_eq!(c.site_id, "site_a");
-        assert_eq!(c.parameters["template_id"], "home");
+        assert_eq!(c.parameters["template_id"], "site_a__home");
+        assert_eq!(c.parameters["content"], r#"{% include "site_a__head" %}{%- extends 'site_a__base' %}{{ x }}"#);
         let mut r = Command { command: "render_template".into(), parameters: json!({"template_id": "home"}), ..c.clone() };
         assert!(apply("{site_b}:gnode:unified:production", &mut r).is_none());
         assert_eq!(r.site_id, "site_b");
-        assert_eq!(r.parameters["template_id"], "home");
+        assert_eq!(r.parameters["template_id"], "site_b__home");
+        // Cross-tenant namespace spoofing via `__` is refused outright.
+        let mut spoof = Command { command: "render_template".into(), parameters: json!({"template_id": "site_a__home"}), ..c.clone() };
+        assert!(apply("{site_b}:gnode:unified:production", &mut spoof).is_some());
         for evil in [r#"{% include ["site_b__home"] %}"#, "{%- include [ 'x' ] %}", "{%include x%}", "{% extends [\"x\"] %}"] {
             let mut e = Command { command: "template_fragment".into(), parameters: json!({"template_id": "t", "content": evil}), ..c.clone() };
             assert!(apply("{site_a}:gnode:unified:production", &mut e).is_some(), "{evil}");

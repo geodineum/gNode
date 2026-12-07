@@ -35,13 +35,69 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
 use std::thread;
 use tera::{Context, Tera};
 
 /// Maximum template render time (P4AF001 fix)
 const RENDER_TIMEOUT_SECS: u64 = 5;
+/// Maximum ad-hoc `render_string` execution time (audit #6: prevents tenant DoS)
+const RENDER_STRING_TIMEOUT_MS: u64 = 500;
+/// Maximum template source size accepted by `render_string` (256 KiB)
+const MAX_RENDER_STRING_TEMPLATE_BYTES: usize = 256 * 1024;
+/// Maximum serialized variables size accepted by `render_string` (1 MiB)
+const MAX_RENDER_STRING_VARS_BYTES: usize = 1024 * 1024;
+/// Maximum rendered HTML output size accepted from `render_string` (4 MiB)
+const MAX_RENDER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum steps permitted in Tera's `range()` helper per call
+const MAX_RANGE_STEPS: i64 = 10_000;
+/// Maximum nested `{% for %}` loop depth permitted in ad-hoc `render_string`
+const MAX_AD_HOC_FOR_DEPTH: usize = 2;
+/// Maximum concurrent in-flight `render_string` worker threads
+const MAX_CONCURRENT_AD_HOC_RENDERS: usize = 8;
+
+lazy_static! {
+    static ref AD_HOC_RENDER_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+}
+
+struct AdHocRenderSlot;
+
+impl AdHocRenderSlot {
+    fn acquire(deadline: Instant) -> Result<Self, TemplateError> {
+        let (lock, cvar) = &*AD_HOC_RENDER_SLOTS;
+        let mut in_flight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_flight >= MAX_CONCURRENT_AD_HOC_RENDERS {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(TemplateError::ExecutionLimit(format!(
+                    "render_string concurrency budget ({}) exhausted",
+                    MAX_CONCURRENT_AD_HOC_RENDERS
+                )));
+            };
+            let (guard, timeout) = cvar
+                .wait_timeout(in_flight, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            in_flight = guard;
+            if timeout.timed_out() && *in_flight >= MAX_CONCURRENT_AD_HOC_RENDERS {
+                return Err(TemplateError::ExecutionLimit(format!(
+                    "render_string concurrency budget ({}) exhausted",
+                    MAX_CONCURRENT_AD_HOC_RENDERS
+                )));
+            }
+        }
+        *in_flight += 1;
+        Ok(AdHocRenderSlot)
+    }
+}
+
+impl Drop for AdHocRenderSlot {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*AD_HOC_RENDER_SLOTS;
+        let mut in_flight = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
 
 use crate::config::GNodeSettings;
 use crate::integration::connection_manager::with_connection;
@@ -105,11 +161,59 @@ impl From<crate::GeometricError> for TemplateError {
     }
 }
 
-/// Templates come from tenants: Tera's `get_env` would hand them the daemon's environment.
+/// Templates come from tenants: block `get_env` (daemon secrets) and cap
+/// `range()` iterations so a tenant template cannot spin CPU/RAM indefinitely.
 fn no_environment(tera: &mut Tera) {
     tera.register_function("get_env", |_: &std::collections::HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
         Err(tera::Error::msg("get_env is not available in templates"))
     });
+    tera.register_function("range", |args: &std::collections::HashMap<String, tera::Value>| -> tera::Result<tera::Value> {
+        let start = args.get("start").and_then(|v| v.as_i64()).unwrap_or(0);
+        let end = args
+            .get("end")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| tera::Error::msg("range() requires an integer `end` argument"))?;
+        let step_by = args.get("step_by").and_then(|v| v.as_i64()).unwrap_or(1);
+        if step_by <= 0 {
+            return Err(tera::Error::msg("range() `step_by` must be > 0"));
+        }
+        if end <= start {
+            return Ok(tera::Value::Array(Vec::new()));
+        }
+        let span = end.saturating_sub(start);
+        let count = (span - 1) / step_by + 1;
+        if count > MAX_RANGE_STEPS {
+            return Err(tera::Error::msg(format!(
+                "range() length {} exceeds maximum allowed {}",
+                count, MAX_RANGE_STEPS
+            )));
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        let mut cur = start;
+        while cur < end {
+            out.push(tera::Value::from(cur));
+            cur = cur.saturating_add(step_by);
+        }
+        Ok(tera::Value::Array(out))
+    });
+}
+
+/// Measure maximum `{% for %}` nesting depth in a template string.
+fn max_for_loop_depth(template: &str) -> usize {
+    lazy_static! {
+        static ref FOR_TAG: Regex = Regex::new(r"\{%[-+]?\s*(for|endfor)\b").unwrap();
+    }
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    for cap in FOR_TAG.captures_iter(template) {
+        if &cap[1] == "for" {
+            depth += 1;
+            max_depth = max_depth.max(depth);
+        } else {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    max_depth
 }
 
 // Thread-safe singleton Tera engine instance
@@ -579,7 +683,14 @@ fn render_registered_template_with_timeout(
         let _ = tx.send(result);
     });
 
-    match rx.recv_timeout(Duration::from_secs(RENDER_TIMEOUT_SECS)) {
+    let wait = || rx.recv_timeout(Duration::from_secs(RENDER_TIMEOUT_SECS));
+    let recv_res = match tokio::runtime::Handle::try_current() {
+        Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    };
+    match recv_res {
         Ok(result) => result.map_err(IntegrationError::from),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(TemplateError::ExecutionLimit(format!(
             "Template '{}' rendering exceeded {}s timeout",
@@ -664,25 +775,98 @@ pub fn render_template(
 /// )?;
 /// ```
 pub fn render_string(template: &str, variables: &Value) -> IntegrationResult<String> {
-    let mut tera = Tera::default();
-    no_environment(&mut tera);
-    tera.autoescape_on(vec![".html", ".htm", ".xml"]);
+    if template.len() > MAX_RENDER_STRING_TEMPLATE_BYTES {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "render_string template size {} exceeds {} byte limit",
+            template.len(),
+            MAX_RENDER_STRING_TEMPLATE_BYTES
+        ))
+        .into());
+    }
+    let vars_len = serde_json::to_string(variables).map(|s| s.len()).unwrap_or(0);
+    if vars_len > MAX_RENDER_STRING_VARS_BYTES {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "render_string variables size {} exceeds {} byte limit",
+            vars_len, MAX_RENDER_STRING_VARS_BYTES
+        ))
+        .into());
+    }
+    let for_depth = max_for_loop_depth(template);
+    if for_depth > MAX_AD_HOC_FOR_DEPTH {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "render_string nested loop depth {} exceeds limit {}",
+            for_depth, MAX_AD_HOC_FOR_DEPTH
+        ))
+        .into());
+    }
 
-    // Use .html extension to ensure auto-escaping (P2DF003 fix)
-    let temp_id = "__temp__.html";
-    tera.add_raw_template(temp_id, template).map_err(|e| {
-        TemplateError::SyntaxError(format!("Failed to parse template: {}", e))
-    })?;
-
+    let deadline = Instant::now() + Duration::from_millis(RENDER_STRING_TIMEOUT_MS);
+    let template_owned = template.to_string();
     let context = Context::from_serialize(variables).map_err(|e| {
-        IntegrationError::new(IntegrationErrorKind::ScriptExecution, format!("Failed to build template context: {}", e))
+        IntegrationError::new(
+            IntegrationErrorKind::ScriptExecution,
+            format!("Failed to build template context: {}", e),
+        )
     })?;
 
-    let output = tera.render(temp_id, &context).map_err(|e| {
-        TemplateError::SyntaxError(e.to_string())
-    })?;
+    // If invoked from inside the Tokio multi-threaded Concurrent lane, move
+    // both the slot wait and the render wait off the Tokio worker via
+    // `block_in_place` so other tenants' commands (e.g. `ping`) never starve.
+    let run_budgeted = move || -> IntegrationResult<String> {
+        let slot = AdHocRenderSlot::acquire(deadline).map_err(IntegrationError::from)?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _slot = slot;
+            let mut tera = Tera::default();
+            no_environment(&mut tera);
+            tera.autoescape_on(vec![".html", ".htm", ".xml"]);
 
-    Ok(output)
+            // Use .html extension to ensure auto-escaping (P2DF003 fix)
+            let temp_id = "__temp__.html";
+            let res = tera
+                .add_raw_template(temp_id, &template_owned)
+                .map_err(|e| TemplateError::SyntaxError(format!("Failed to parse template: {}", e)))
+                .and_then(|()| {
+                    tera.render(temp_id, &context)
+                        .map_err(|e| TemplateError::SyntaxError(e.to_string()))
+                })
+                .and_then(|out| {
+                    if out.len() > MAX_RENDER_OUTPUT_BYTES {
+                        Err(TemplateError::ExecutionLimit(format!(
+                            "render_string output size {} exceeds {} byte limit",
+                            out.len(),
+                            MAX_RENDER_OUTPUT_BYTES
+                        )))
+                    } else {
+                        Ok(out)
+                    }
+                });
+            let _ = tx.send(res);
+        });
+
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or(Duration::ZERO);
+        match rx.recv_timeout(remaining) {
+            Ok(result) => result.map_err(IntegrationError::from),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(TemplateError::ExecutionLimit(format!(
+                "render_string exceeded {}ms execution budget",
+                RENDER_STRING_TIMEOUT_MS
+            ))
+            .into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(TemplateError::ExecutionLimit(
+                "render_string worker panicked".to_string(),
+            )
+            .into()),
+        }
+    };
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
+            tokio::task::block_in_place(run_budgeted)
+        }
+        _ => run_budgeted(),
+    }
 }
 
 /// Delete a template for `site_id` from Tera engine, `TEMPLATE_DEPS`, and ValKey.
@@ -1098,6 +1282,25 @@ mod tests {
         );
         assert!(output.is_ok());
         assert_eq!(output.unwrap(), "test");
+    }
+
+    #[test]
+    fn test_render_string_budget_rejects_abuse() {
+        // 1. Oversized template rejected immediately
+        let huge = "a".repeat(MAX_RENDER_STRING_TEMPLATE_BYTES + 1);
+        assert!(render_string(&huge, &json!({})).is_err());
+
+        // 2. Oversized range() rejected immediately
+        let big_range = "{% for i in range(end=1000000) %}x{% endfor %}";
+        assert!(render_string(big_range, &json!({})).is_err());
+
+        // 3. Deeply nested loops (depth > 2) rejected immediately
+        let nested = "{% for i in range(end=10) %}{% for j in range(end=10) %}{% for k in range(end=10) %}x{% endfor %}{% endfor %}{% endfor %}";
+        assert!(render_string(nested, &json!({})).is_err());
+
+        // 4. Normal 2-level small loop still works
+        let ok = "{% for i in range(end=3) %}{% for j in range(end=2) %}{{ i }}{{ j }},{% endfor %}{% endfor %}";
+        assert_eq!(render_string(ok, &json!({})).unwrap(), "00,01,10,11,20,21,");
     }
 
     #[test]

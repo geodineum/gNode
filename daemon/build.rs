@@ -158,6 +158,11 @@ fn discover_signed_extensions(out_dir: &Path) -> (String, Vec<StagedExtension>) 
         if !path.is_dir() {
             continue;
         }
+        // Only directories declaring an extension manifest are extensions;
+        // ignore unrelated subdirectories (e.g. `.git`, docs).
+        if !path.join("extension.yaml").is_file() {
+            continue;
+        }
         match verify_and_stage(&path, out_dir) {
             Ok(Some((module_rs, staged_ext))) => {
                 out.push_str(&module_rs);
@@ -165,8 +170,11 @@ fn discover_signed_extensions(out_dir: &Path) -> (String, Vec<StagedExtension>) 
             }
             Ok(None) => {} // verified but no Rust handlers (Lua-only)
             Err(msg) => {
-                println!(
-                    "cargo:warning=skipping extension at {}: {}",
+                // Fail closed: silently skipping a broken or re-signed-forgetting
+                // extension compiles a crippled daemon (or leaves a stale build in
+                // place) with no build error.
+                panic!(
+                    "Refusing to build: signed extension verification failed for {}: {}",
                     path.display(),
                     msg
                 );

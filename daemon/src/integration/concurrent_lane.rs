@@ -35,8 +35,10 @@ use std::sync::OnceLock;
 use std::future::Future;
 
 use log::{debug, error, info, warn};
+use redis::aio::MultiplexedConnection;
 use redis::Client;
 use tokio::runtime::Runtime;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::daemon::Command;
 
@@ -47,6 +49,29 @@ static CONCURRENT_LANE_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// tasks. Cheap to clone (just an Arc<...> internally). Initialized
 /// alongside the runtime.
 static CONCURRENT_LANE_CLIENT: OnceLock<Arc<Client>> = OnceLock::new();
+
+/// Cached shared multiplexed ValKey connection so Concurrent-lane commands
+/// reuse a single TCP socket instead of opening a fresh connection per command
+/// (audit performance finding: 305 connections for 300 pings).
+static CONCURRENT_LANE_CONN: OnceLock<AsyncMutex<Option<MultiplexedConnection>>> = OnceLock::new();
+
+async fn acquire_shared_conn(client: &Client) -> redis::RedisResult<MultiplexedConnection> {
+    let slot = CONCURRENT_LANE_CONN.get_or_init(|| AsyncMutex::new(None));
+    let mut guard = slot.lock().await;
+    if let Some(ref conn) = *guard {
+        return Ok(conn.clone());
+    }
+    let conn = client.get_multiplexed_async_connection().await?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+async fn invalidate_shared_conn() {
+    if let Some(slot) = CONCURRENT_LANE_CONN.get() {
+        let mut guard = slot.lock().await;
+        *guard = None;
+    }
+}
 
 /// Initialize the Concurrent-lane runtime + client. Call ONCE at daemon
 /// startup, before any consumer worker spawns.
@@ -142,7 +167,7 @@ pub async fn dispatch(
         }
     };
 
-    let mut conn = match client.get_multiplexed_async_connection().await {
+    let mut conn = match acquire_shared_conn(client).await {
         Ok(c) => c,
         Err(e) => {
             error!(
@@ -211,6 +236,7 @@ pub async fn dispatch(
         let write_result: redis::RedisResult<Option<String>> = write.query_async(&mut conn).await;
 
         if let Err(e) = write_result {
+            invalidate_shared_conn().await;
             error!(
                 "[concurrent_lane] failed to write response to {}: {}",
                 response_key, e
