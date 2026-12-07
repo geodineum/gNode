@@ -13,13 +13,19 @@ Key Schema:
   {site_id}:gcore:config:{Manager}      → HASH, per-site override
   {default}:gcore:config:{Manager}      → HASH, global default (bootloader seed)
   {site_id}:gcore:secrets:{Manager}     → HASH, per-site secrets (ACL-restricted)
-  {default}:gcore:secrets:{Manager}     → HASH, global secrets
 
-Lookup chain (for any read):
+Lookup chain (config reads):
   1. {site_id}:gcore:config:{Manager} HGET {key}
   2. {default}:gcore:config:{Manager} HGET {key}
   3. caller-supplied default (passed as arg)
   4. nil
+
+Secrets have no shared layer. Every secret here signs, encrypts or
+authenticates for ONE tenant (link_secret, jwt_secret, encryption_key,
+api keys, storage.auth): a value shared through {default} would let any
+tenant that reads it mint links, tokens and cookies another tenant
+accepts. A secrets read returns the site's own value or the caller's
+default, never another namespace's.
 
 Field naming:
   - Nested config keys use dot-notation: "cors.allowed_origins",
@@ -40,7 +46,7 @@ Usage:
   -- Secrets (separate keyspace, ACL-restricted via gcore_secrets_rw_<site>)
   FCALL GCORE_MGR_SECRETS_GET 0 example_site SecurityManager jwt_secret
   FCALL GCORE_MGR_SECRETS_SET 0 example_site SecurityManager jwt_secret <value>
-  FCALL GCORE_MGR_SECRETS_SEED 0 default CommsManager '{"email.config.smtp_pass":"..."}'
+  FCALL GCORE_MGR_SECRETS_SEED 0 example_site CommsManager '{"email.config.smtp_pass":"..."}'
 
 Versioning:
   Each SET / SEED / DELETE bumps {site_id}:gcore:config:{Manager}:version
@@ -68,10 +74,6 @@ end
 -- Build global-default key (manager-namespaced).
 local function build_default_config_key(manager)
     return '{default}:gcore:config:' .. manager
-end
-
-local function build_default_secrets_key(manager)
-    return '{default}:gcore:secrets:' .. manager
 end
 
 -- Bump version counter for invalidation tracking.
@@ -331,9 +333,11 @@ server.register_function{
 -- ============================================================================
 -- GCORE_MGR_SECRETS_GET: Single-key lookup on the secrets keyspace
 -- ============================================================================
--- Same fallback chain as CONFIG_GET, but reads {site}:gcore:secrets:{Mgr}.
--- Intended to be ACL-restricted: only gcore_secrets_rw_<site> + the
--- manager's own ACL user should hold read access.
+-- Reads {site}:gcore:secrets:{Mgr} only, then the caller's default. No
+-- {default} layer (see the header): the site's own secret or nothing, so a
+-- manager that finds none creates its own instead of signing with one every
+-- tenant shares. Intended to be ACL-restricted: only gcore_secrets_rw_<site>
+-- + the manager's own ACL user should hold read access.
 --
 -- INTENTIONALLY NO track_mgr_metric() call here. Tracking secret
 -- access in the broadly-readable {site}:metrics:gcore_config hash
@@ -355,12 +359,6 @@ server.register_function{
 
         local site_key = build_secrets_key(site_id, manager)
         local value = server.call('HGET', site_key, key)
-        if value then
-            return value
-        end
-
-        local default_key = build_default_secrets_key(manager)
-        value = server.call('HGET', default_key, key)
         if value then
             return value
         end

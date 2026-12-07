@@ -742,7 +742,7 @@ fallback chain. Mirrors the `gnode_config` precedent. Args are positional (no `K
 | `GCORE_MGR_CONFIG_SEED` | — | site_id, manager, json, mode=NX\|OVERWRITE | count written | Bulk seed; NX is idempotent (installer default) |
 | `GCORE_MGR_CONFIG_DELETE` | — | site_id, manager, key | 1 removed / 0 | Remove a per-site override (falls back to default) |
 | `GCORE_MGR_CONFIG_VERSION` | — | site_id, manager | version (int, 0 if unset) | Config version counter for change detection |
-| `GCORE_MGR_SECRETS_GET` | — | site_id, manager, key, default? | value, default, or nil | Secrets-keyspace lookup (no metric tracking) |
+| `GCORE_MGR_SECRETS_GET` | — | site_id, manager, key, default? | value, default, or nil | The site's own secret, else the caller default: no `{default}` layer, since every secret is one tenant's key (no metric tracking) |
 | `GCORE_MGR_SECRETS_SET` | — | site_id, manager, key, value | 1 new / 0 updated | Write a per-site secret |
 | `GCORE_MGR_SECRETS_SEED` | — | site_id, manager, json, mode=NX\|OVERWRITE | count written | Bulk seed secrets |
 
