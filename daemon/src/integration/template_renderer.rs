@@ -446,18 +446,30 @@ fn normalize_site_id(site_id: &str) -> Result<&str, TemplateError> {
     Ok(site_id)
 }
 
+/// Strip a leading `{site}__` prefix if `tenant_guard::own_templates` already
+/// stamped it, so guard-level scoping and CMS-handler-level `*_for_site` scoping
+/// compose idempotently without double-prefixing keys.
+fn strip_same_site_prefix<'a>(site: &str, id: &'a str) -> &'a str {
+    id.strip_prefix(site)
+        .and_then(|rest| rest.strip_prefix("__"))
+        .filter(|bare| !bare.is_empty())
+        .unwrap_or(id)
+}
+
 /// Internal Tera & dependency-graph key for a template owned by `site_id`.
 pub fn scoped_template_key(site_id: &str, id: &str) -> Result<String, TemplateError> {
     let site = normalize_site_id(site_id)?;
-    validate_template_id(id)?;
-    Ok(format!("{}__{}", site, id))
+    let bare = strip_same_site_prefix(site, id);
+    validate_template_id(bare)?;
+    Ok(format!("{}__{}", site, bare))
 }
 
 /// Hash-tagged ValKey key for a template owned by `site_id`.
 pub fn valkey_template_key(site_id: &str, id: &str) -> Result<String, TemplateError> {
     let site = normalize_site_id(site_id)?;
-    validate_template_id(id)?;
-    Ok(format!("{{{}}}:template:{}", site, id))
+    let bare = strip_same_site_prefix(site, id);
+    validate_template_id(bare)?;
+    Ok(format!("{{{}}}:template:{}", site, bare))
 }
 
 /// Return true if any `include`, `extends`, or `import` tag in `content` does not
@@ -490,11 +502,12 @@ pub fn rewrite_site_includes(site_id: &str, content: &str) -> Result<String, Tem
     }
     // Validate every referenced template ID before rewriting
     for cap in NAMED_INCLUDE.captures_iter(content) {
-        validate_template_id(&cap[3])?;
+        validate_template_id(strip_same_site_prefix(site, &cap[3]))?;
     }
     Ok(NAMED_INCLUDE
         .replace_all(content, |c: &regex::Captures| {
-            format!("{}{}{}__{}{}", &c[1], &c[2], site, &c[3], &c[2])
+            let bare = strip_same_site_prefix(site, &c[3]);
+            format!("{}{}{}__{}{}", &c[1], &c[2], site, bare, &c[2])
         })
         .into_owned())
 }
@@ -1451,6 +1464,15 @@ mod tests {
         assert_eq!(scoped_template_key("site_a", "homepage").unwrap(), "site_a__homepage");
         assert_eq!(valkey_template_key("site_a", "homepage").unwrap(), "{site_a}:template:homepage");
         assert_eq!(scoped_template_key("", "homepage").unwrap(), "default__homepage");
+        // Idempotent when tenant_guard::own_templates has already stamped `{site}__`
+        assert_eq!(scoped_template_key("site_a", "site_a__homepage").unwrap(), "site_a__homepage");
+        assert_eq!(valkey_template_key("site_a", "site_a__homepage").unwrap(), "{site_a}:template:homepage");
+        assert_eq!(
+            rewrite_site_includes("site_a", r#"{% include "site_a__header" %}"#).unwrap(),
+            r#"{% include "site_a__header" %}"#
+        );
+        // Another site's prefix is NOT stripped — still scoped under site_a
+        assert_eq!(scoped_template_key("site_a", "site_b__homepage").unwrap(), "site_a__site_b__homepage");
         assert!(scoped_template_key("bad__site", "homepage").is_err());
         assert!(scoped_template_key("bad:site", "homepage").is_err());
     }
