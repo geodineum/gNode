@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -146,6 +146,51 @@ struct CircuitState {
     open_until: Option<Instant>,
 }
 
+struct ConcurrencyPermit<'a> {
+    slots: &'a (Mutex<usize>, Condvar),
+}
+
+impl<'a> ConcurrencyPermit<'a> {
+    fn acquire(
+        slots: &'a (Mutex<usize>, Condvar),
+        max: usize,
+        deadline: Instant,
+        ext_name: &str,
+    ) -> Result<Self, String> {
+        let (lock, cvar) = slots;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= max {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "extension '{}' concurrency limit ({}) exhausted",
+                    ext_name, max
+                ));
+            };
+            let (guard, timeout) = cvar
+                .wait_timeout(active, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+            if timeout.timed_out() && *active >= max {
+                return Err(format!(
+                    "extension '{}' concurrency limit ({}) exhausted",
+                    ext_name, max
+                ));
+            }
+        }
+        *active += 1;
+        Ok(Self { slots })
+    }
+}
+
+impl Drop for ConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.slots;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
 struct SupervisedExtension {
     name: String,
     version: String,
@@ -158,6 +203,7 @@ struct SupervisedExtension {
     circuit_threshold: u32,
     circuit_cooldown: Duration,
     live: Mutex<Option<LivePersistentWorker>>,
+    oneshot_slots: (Mutex<usize>, Condvar),
     circuit: Mutex<CircuitState>,
     requests_total: AtomicU64,
     requests_ok: AtomicU64,
@@ -275,9 +321,12 @@ impl SupervisedExtension {
         });
 
         let stderr_thread = thread::spawn(move || {
-            if let Some(s) = stderr {
-                let mut sink = Vec::new();
-                let _ = s.take(WORKER_STDERR_CAP).read_to_end(&mut sink);
+            if let Some(mut s) = stderr {
+                // Keep first WORKER_STDERR_CAP bytes, then drain remaining stderr
+                // so chatty workers do not die from SIGPIPE while keeping O(1) RAM.
+                let mut retained = Vec::new();
+                let _ = s.by_ref().take(WORKER_STDERR_CAP).read_to_end(&mut retained);
+                let _ = std::io::copy(&mut s, &mut std::io::sink());
             }
         });
 
@@ -393,6 +442,20 @@ impl SupervisedExtension {
     }
 
     fn execute_oneshot(&self, frame: Vec<u8>, expected_id: &str) -> CommandResult {
+        let deadline = Instant::now() + Duration::from_millis(self.limits.timeout_ms);
+        let _permit = match ConcurrencyPermit::acquire(
+            &self.oneshot_slots,
+            self.limits.max_concurrent,
+            deadline,
+            &self.name,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.requests_failed.fetch_add(1, Ordering::Relaxed);
+                return CommandResult::error(e);
+            }
+        };
+
         let mut child = match self.build_worker_command().spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -433,7 +496,6 @@ impl SupervisedExtension {
             buf
         });
 
-        let deadline = Instant::now() + Duration::from_millis(self.limits.timeout_ms);
         let mut timed_out = false;
         let status = loop {
             match child.try_wait() {
@@ -565,6 +627,7 @@ impl Drop for SupervisedExtension {
 /// Manages Ed25519-verified, kernel-isolated out-of-process extension workers.
 pub struct ExtensionSupervisor {
     staging_dir: PathBuf,
+    _owned_temp_dir: Option<tempfile::TempDir>,
     pubkey: [u8; 32],
     circuit_threshold: u32,
     circuit_cooldown: Duration,
@@ -573,7 +636,37 @@ pub struct ExtensionSupervisor {
 }
 
 impl ExtensionSupervisor {
-    /// Create a supervisor using the baked-in `AUTHOR_PUBKEY`.
+    /// Create a supervisor backed by an atomic daemon-owned `0700` temp directory
+    /// (`mkdtemp`), eliminating predictable `/tmp` pre-creation races.
+    pub fn new_ephemeral() -> Result<Self, String> {
+        Self::with_pubkey_ephemeral(AUTHOR_PUBKEY)
+    }
+
+    /// Create an ephemeral `0700` supervisor verifying against an explicit Ed25519 public key.
+    pub fn with_pubkey_ephemeral(pubkey: [u8; 32]) -> Result<Self, String> {
+        let td = tempfile::Builder::new()
+            .prefix("gnode-ext-stage-")
+            .tempdir()
+            .map_err(|e| format!("failed to create ephemeral supervisor staging dir: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to chmod supervisor staging dir: {}", e))?;
+        }
+        let staging_dir = td.path().to_path_buf();
+        Ok(Self {
+            staging_dir,
+            _owned_temp_dir: Some(td),
+            pubkey,
+            circuit_threshold: DEFAULT_CIRCUIT_THRESHOLD,
+            circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
+            extensions: RwLock::new(HashMap::new()),
+            command_map: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Create a supervisor using the baked-in `AUTHOR_PUBKEY` at an explicit directory.
     pub fn new(staging_dir: impl AsRef<Path>) -> Result<Self, String> {
         Self::with_pubkey(staging_dir, AUTHOR_PUBKEY)
     }
@@ -586,10 +679,12 @@ impl ExtensionSupervisor {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("failed to chmod supervisor staging dir {:?}: {}", dir, e))?;
         }
         Ok(Self {
             staging_dir: dir,
+            _owned_temp_dir: None,
             pubkey,
             circuit_threshold: DEFAULT_CIRCUIT_THRESHOLD,
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
@@ -673,21 +768,36 @@ impl ExtensionSupervisor {
             ));
         }
 
-        // Refuse shadowing ANY core daemon command or another extension's command.
+        // Refuse shadowing ANY core daemon command (including camelCase/UPPERCASE spellings)
+        // or another extension's command.
+        let canonical_reserved: HashSet<String> = reserved_commands
+            .iter()
+            .map(|c| crate::integration::tenant_guard::canonical(c))
+            .collect();
+        let canonical_existing: HashSet<String> = cmap
+            .keys()
+            .map(|c| crate::integration::tenant_guard::canonical(c))
+            .collect();
         let mut expanded_tokens = Vec::new();
         for cmd in &verified.commands {
             let lower = cmd.to_ascii_lowercase();
             let upper = cmd.to_ascii_uppercase();
+            let canon = crate::integration::tenant_guard::canonical(cmd);
             if reserved_commands.contains(cmd)
                 || reserved_commands.contains(&lower)
                 || reserved_commands.contains(&upper)
+                || canonical_reserved.contains(&canon)
             {
                 return Err(format!(
                     "extension '{}' may not shadow reserved core command {:?}",
                     verified.name, cmd
                 ));
             }
-            if cmap.contains_key(cmd) || cmap.contains_key(&lower) || cmap.contains_key(&upper) {
+            if cmap.contains_key(cmd)
+                || cmap.contains_key(&lower)
+                || cmap.contains_key(&upper)
+                || canonical_existing.contains(&canon)
+            {
                 return Err(format!(
                     "extension '{}' command {:?} collides with an already-registered extension command",
                     verified.name, cmd
@@ -748,6 +858,7 @@ impl ExtensionSupervisor {
             circuit_threshold: self.circuit_threshold,
             circuit_cooldown: self.circuit_cooldown,
             live: Mutex::new(None),
+            oneshot_slots: (Mutex::new(0), Condvar::new()),
             circuit: Mutex::new(CircuitState {
                 consecutive_failures: 0,
                 open_until: None,
@@ -820,25 +931,26 @@ static GLOBAL_SUPERVISOR: OnceLock<Arc<ExtensionSupervisor>> = OnceLock::new();
 /// Initialize or retrieve the daemon's global out-of-process extension supervisor.
 pub fn global_supervisor() -> Arc<ExtensionSupervisor> {
     Arc::clone(GLOBAL_SUPERVISOR.get_or_init(|| {
-        let staging = std::env::temp_dir().join(format!("gnode-ext-stage-{}", std::process::id()));
         Arc::new(
-            ExtensionSupervisor::new(staging)
+            ExtensionSupervisor::new_ephemeral()
                 .expect("failed to initialize global ExtensionSupervisor"),
         )
     }))
 }
 
-/// Discover and register all Ed25519-verified out-of-process worker extensions
-/// from `GNODE_EXT_WORKER_DIR` (if set), returning the newly registered command tokens.
+/// Idempotently discover and register all Ed25519-verified out-of-process worker
+/// extensions from `GNODE_EXT_WORKER_DIR` (if set), returning ALL registered
+/// supervised command tokens so repeated `CommandHandlerRegistry::new()` calls
+/// always see the full supervised command surface.
 pub fn discover_from_env(reserved_commands: &HashSet<String>) -> Vec<String> {
-    let Ok(dir) = std::env::var("GNODE_EXT_WORKER_DIR") else {
-        return Vec::new();
-    };
-    let trimmed = dir.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
+    let sup = global_supervisor();
+    if let Ok(dir) = std::env::var("GNODE_EXT_WORKER_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let _ = sup.load_directory(Path::new(trimmed), reserved_commands);
+        }
     }
-    global_supervisor().load_directory(Path::new(trimmed), reserved_commands)
+    sup.registered_tokens()
 }
 
 /// Stateless `CommandHandlerFn` trampoline registered in `CommandHandlerRegistry`

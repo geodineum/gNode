@@ -429,15 +429,18 @@ out = [
     fields.get("chat_id", ""),
     fields.get("callback_message_id", ""),
 ]
-print("\t".join(x.replace("\t", " ").replace("\n", " ") for x in out))
+print("\x1f".join(x.replace("\x1f", " ").replace("\n", " ") for x in out))
 ' "$STREAM" "$COMMS_ENV" "$COMMS_SIGNING_KEY" <<< "$RAW")
-        IFS=$'\t' read -r EID mac_ok is_cb txt op chat cmid <<< "$PARSED"
+        IFS=$'\x1f' read -r EID mac_ok is_cb txt op chat cmid <<< "$PARSED"
         HANDLED=false
         if [[ "$is_cb" == "true" && "$txt" == grant:* ]]; then
             action="${txt#grant:}"; action="${action%%:*}"
             rid="${txt##*:}"
             if [[ "$mac_ok" != "1" ]]; then
                 log "REFUSED ${action} ${rid}: invalid or missing inbound_mac (unauthenticated stream write)"
+                HANDLED=true
+            elif [[ ! "$rid" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                log "REFUSED ${action}: malformed request id"
                 HANDLED=true
             elif [[ ",${ADMINS}," != *",${op},"* ]]; then
                 log "REFUSED ${action} ${rid}: operator ${op} is not in the admin allowlist"

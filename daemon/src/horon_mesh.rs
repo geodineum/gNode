@@ -37,6 +37,12 @@ use horon::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// Hard DoS bounds on caller-supplied stratified/Pareto queries.
+const MAX_QUERY_FILTERS: usize = 64;
+const MAX_QUERY_OBJECTIVES: usize = 32;
+const MAX_QUERY_LIMIT: usize = 1_000;
 
 /// Total semantic dimensions in `topology.htt` (12 reserved Horon dims + 8 SLA axes).
 pub const MESH_SEMANTIC_DIMS: usize = 20;
@@ -323,6 +329,9 @@ impl MeshEntity {
         }
         if let Some(c) = record.get("c").and_then(Value::as_object) {
             for (k, v) in c {
+                if matches!(k.as_str(), "id" | "shape" | "environment" | "owner" | "visibility") {
+                    continue;
+                }
                 match v {
                     Value::String(s) => {
                         metadata.entry(k.clone()).or_insert_with(|| s.clone());
@@ -577,6 +586,20 @@ fn default_true() -> bool {
 
 impl MeshQueryParams {
     pub fn build_query(&self) -> Result<StratifiedQuery, String> {
+        if self.filters.len() > MAX_QUERY_FILTERS {
+            return Err(format!(
+                "query filter count {} exceeds maximum {}",
+                self.filters.len(),
+                MAX_QUERY_FILTERS
+            ));
+        }
+        if self.objectives.len() > MAX_QUERY_OBJECTIVES {
+            return Err(format!(
+                "query objective count {} exceeds maximum {}",
+                self.objectives.len(),
+                MAX_QUERY_OBJECTIVES
+            ));
+        }
         let mut q = StratifiedQuery::new().prefix("/entities");
         if let Some(ref sh) = self.shape {
             if !sh.is_empty() {
@@ -608,7 +631,7 @@ impl MeshQueryParams {
             };
         }
         q.prefer_headroom = self.prefer_headroom;
-        q.limit = self.limit;
+        q.limit = self.limit.map(|l| l.min(MAX_QUERY_LIMIT));
         Ok(q)
     }
 }
@@ -655,6 +678,7 @@ pub struct HoronTopologyProjection {
     path: PathBuf,
     origin: String,
     horon: Mutex<Horon>,
+    last_valkey_digest: Mutex<Option<[u8; 32]>>,
     signing_seed: [u8; 32],
 }
 
@@ -684,6 +708,7 @@ impl HoronTopologyProjection {
             path,
             origin: origin.into(),
             horon: Mutex::new(horon),
+            last_valkey_digest: Mutex::new(None),
             signing_seed,
         })
     }
@@ -732,6 +757,9 @@ impl HoronTopologyProjection {
     }
 
     /// Synchronize the `.htt` projection directly from ValKey's `{tk}:entities` hash.
+    ///
+    /// Computes a canonical SHA-256 digest of the sorted `(id, raw_json)` snapshot
+    /// first so unchanged constellations incur **zero** WAL writes on repeated queries.
     pub fn sync_from_valkey(
         &self,
         conn: &mut redis::Connection,
@@ -741,6 +769,29 @@ impl HoronTopologyProjection {
             .arg(format!("{}:entities", topology_key))
             .query(conn)
             .map_err(|e| format!("failed to read {}:entities from ValKey: {}", topology_key, e))?;
+
+        let mut sorted_raw: Vec<(&String, &String)> = raw_map.iter().collect();
+        sorted_raw.sort_by(|a, b| a.0.cmp(b.0));
+        let mut hasher = Sha256::new();
+        hasher.update(topology_key.as_bytes());
+        hasher.update(b"\n");
+        for (k, v) in &sorted_raw {
+            hasher.update((k.len() as u64).to_le_bytes());
+            hasher.update(k.as_bytes());
+            hasher.update((v.len() as u64).to_le_bytes());
+            hasher.update(v.as_bytes());
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+
+        {
+            let prev = self
+                .last_valkey_digest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *prev == Some(digest) {
+                return Ok(raw_map.len());
+            }
+        }
 
         let parsed: HashMap<String, Value> = raw_map
             .into_iter()
@@ -758,7 +809,12 @@ impl HoronTopologyProjection {
             entities.push(MeshEntity::from_valkey_record(id, rec, parent_shape));
         }
         entities.sort_by(|a, b| a.id.cmp(&b.id));
-        self.sync_entities(&entities)
+        let count = self.sync_entities(&entities)?;
+        *self
+            .last_valkey_digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+        Ok(count)
     }
 
     /// Execute a two-stage stratified discovery query with strict tenant isolation
@@ -857,7 +913,10 @@ impl HoronTopologyProjection {
         let baseline = run_filtered_query(&guard, caller_site_id, &query, pareto)?;
         let baseline_json = format_query_response(&guard, &baseline, if pareto { "pareto" } else { "stratified" });
 
-        // Compact live file cleanly or copy bytes directly (Horon handles snapshot+WAL replay).
+        // Flush any buffered WAL writes before cloning bytes into the scratch file.
+        guard
+            .flush()
+            .map_err(|e| format!("failed to flush live topology.htt before what-if: {}", e))?;
         let scratch = tempfile::NamedTempFile::new()
             .map_err(|e| format!("failed to create what-if scratch file: {}", e))?;
         std::fs::copy(&self.path, scratch.path())
@@ -871,6 +930,25 @@ impl HoronTopologyProjection {
         };
         let sim = Horon::open_with_config(scratch.path(), cfg)
             .map_err(|e| format!("failed to open what-if clone: {}", e))?;
+
+        // If the operator supplied synthetic baseline entities in `params.entities`,
+        // replace ONLY the scratch clone (never live topology.htt).
+        if let Some(ref synthetic) = params.entities {
+            let live_keys: HashSet<String> = synthetic
+                .iter()
+                .map(|e| MeshEntity::horon_key(&e.id))
+                .collect();
+            if let Ok(existing) = sim.list("/entities") {
+                for k in existing {
+                    if !live_keys.contains(&k) {
+                        let _ = sim.remove(&k);
+                    }
+                }
+            }
+            for e in synthetic {
+                upsert_entity_into(&sim, e)?;
+            }
+        }
 
         for m in mutations {
             apply_what_if_mutation(&sim, m)?;

@@ -193,22 +193,19 @@ fn describe_from(
     parent_raw: Option<String>,
     out: Vec<String>,
     inc: Vec<String>,
-    tk: &str,
+    _tk: &str,
 ) -> CommandResult {
     match raw {
-        None => CommandResult::error(format!("Entity '{}' not found in {}", entity_id, tk)),
+        None => CommandResult::error(format!("Entity '{}' not found", entity_id)),
         Some(json_str) => match serde_json::from_str::<Value>(&json_str) {
             Ok(entity) => {
                 let parent_val = parent_raw
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 if !entity_visible_to(caller_site_id, entity_id, &entity, parent_val.as_ref()) {
-                    // Return the exact same error as not found so tenants cannot use
-                    // `service_describe` as an existence oracle for other tenants' IDs.
-                    return CommandResult::error(format!(
-                        "Entity '{}' not found in {}",
-                        entity_id, tk
-                    ));
+                    // Return the exact same error as not found (without leaking any
+                    // constellation key name) so tenants have zero existence oracle.
+                    return CommandResult::error(format!("Entity '{}' not found", entity_id));
                 }
                 CommandResult::success(build_describe_response(
                     entity_id,

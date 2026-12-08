@@ -312,6 +312,27 @@ fn has_recursive_macro(template: &str) -> bool {
     false
 }
 
+/// Measure maximum delimiter/expression nesting (`(`, `[`, `{`) in a template
+/// so a crafted payload with thousands of nested expressions cannot overflow
+/// Tera's recursive-descent parser stack before entering the isolated worker.
+fn max_expr_nesting_depth(template: &str) -> usize {
+    let mut depth = 0usize;
+    let mut max_depth = 0usize;
+    for b in template.bytes() {
+        match b {
+            b'(' | b'[' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
 /// Apply uniform static DoS guards to both registered and ad-hoc templates.
 fn validate_template_safety(content: &str) -> Result<(), TemplateError> {
     if content.len() > MAX_RENDER_STRING_TEMPLATE_BYTES {
@@ -326,6 +347,13 @@ fn validate_template_safety(content: &str) -> Result<(), TemplateError> {
         return Err(TemplateError::ExecutionLimit(format!(
             "template nested loop depth {} exceeds limit {}",
             for_depth, MAX_AD_HOC_FOR_DEPTH
+        )));
+    }
+    let expr_depth = max_expr_nesting_depth(content);
+    if expr_depth > 32 {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "template expression nesting depth {} exceeds limit 32",
+            expr_depth
         )));
     }
     if has_recursive_macro(content) {
@@ -1114,25 +1142,46 @@ pub fn render_template_for_site(
     };
 
     if !template_exists {
-        let template_key = valkey_template_key(site_id, id).map_err(IntegrationError::from)?;
-        let content: Option<String> = with_connection(|conn| {
-            redis::cmd("GET")
-                .arg(&template_key)
-                .query(conn)
-                .map_err(|e| {
-                    IntegrationError::new(
-                        IntegrationErrorKind::ScriptExecution,
-                        format!("Failed to retrieve template from ValKey: {}", e),
-                    )
-                })
-        })?;
-
-        match content {
-            Some(content) => {
-                register_template_in_memory_for_site(site_id, id, &content)?;
+        // Hydrate root template and any missing transitive includes/extends/imports
+        // from ValKey (supports cold daemon restarts cleanly).
+        let mut to_load = vec![id.to_string()];
+        let mut loaded = HashSet::new();
+        while let Some(cur_id) = to_load.pop() {
+            let cur_scoped = scoped_template_key(site_id, &cur_id).map_err(IntegrationError::from)?;
+            if !loaded.insert(cur_scoped.clone()) {
+                continue;
             }
-            None => {
-                return Err(TemplateError::NotFound(id.to_string()).into());
+            let already_present = TEMPLATE_SOURCES
+                .read()
+                .map(|s| s.contains_key(&cur_scoped))
+                .unwrap_or(false);
+            if already_present {
+                continue;
+            }
+            let template_key = valkey_template_key(site_id, &cur_id).map_err(IntegrationError::from)?;
+            let content: Option<String> = with_connection(|conn| {
+                redis::cmd("GET")
+                    .arg(&template_key)
+                    .query(conn)
+                    .map_err(|e| {
+                        IntegrationError::new(
+                            IntegrationErrorKind::ScriptExecution,
+                            format!("Failed to retrieve template from ValKey: {}", e),
+                        )
+                    })
+            })?;
+            match content {
+                Some(content) => {
+                    let refs = extract_template_refs(&content);
+                    register_template_in_memory_for_site(site_id, &cur_id, &content)?;
+                    for r in refs {
+                        to_load.push(r);
+                    }
+                }
+                None if cur_scoped == scoped_id => {
+                    return Err(TemplateError::NotFound(id.to_string()).into());
+                }
+                None => {}
             }
         }
     }

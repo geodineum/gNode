@@ -110,9 +110,10 @@ fn ed25519_verification_rejects_tampering_symlinks_and_core_shadowing() {
     // Wrong public key fails strictly
     assert!(verify_extension_with_key(&ext_dir, &wrong_pubkey).is_err());
 
-    // 2. Core command shadowing is refused by supervisor
+    // 2. Core command shadowing (including camelCase spelling) is refused by supervisor
     let mut reserved = HashSet::new();
     reserved.insert("ping".to_string());
+    reserved.insert("register_service".to_string());
     let shadow_ext = build_signed_ext(
         tmp.path(),
         "shadow_ext",
@@ -121,12 +122,26 @@ fn ed25519_verification_rejects_tampering_symlinks_and_core_shadowing() {
         "  max_memory_mb: 64\n",
         &seed,
     );
-    let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage"), pubkey).unwrap();
+    let sup = ExtensionSupervisor::with_pubkey_ephemeral(pubkey).unwrap();
     let err = sup.load_extension_dir(&shadow_ext, &reserved).unwrap_err();
     assert!(
         err.contains("shadow reserved core command"),
         "unexpected error: {}",
         err
+    );
+    let camel_shadow = build_signed_ext(
+        tmp.path(),
+        "camel_shadow",
+        "persistent",
+        &["registerService"],
+        "  max_memory_mb: 64\n",
+        &seed,
+    );
+    let camel_err = sup.load_extension_dir(&camel_shadow, &reserved).unwrap_err();
+    assert!(
+        camel_err.contains("shadow reserved core command"),
+        "camelCase shadowing must be refused, got: {}",
+        camel_err
     );
 
     // 3. Flip 1 bit in signature -> rejected
@@ -397,4 +412,44 @@ fn oneshot_mode_and_circuit_breaker_prevent_crash_loop_dos() {
         .unwrap();
     assert_eq!(recovered.status, "ok", "expected recovery after cooldown: {:?}", recovered.error);
     assert_eq!(sup.status()["extensions"][0]["state"], "healthy");
+
+    // Oneshot max_concurrent=1 rejects concurrent overflow cleanly
+    let conc_dir = build_signed_ext(
+        tmp.path(),
+        "conc_oneshot",
+        "oneshot",
+        &["ext_hang", "ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 250\n  max_concurrent: 1\n",
+        &seed,
+    );
+    let sup2 = std::sync::Arc::new(
+        ExtensionSupervisor::with_pubkey_ephemeral(pubkey)
+            .unwrap()
+            .with_circuit_policy(5, Duration::from_secs(1)),
+    );
+    sup2.load_extension_dir(&conc_dir, &HashSet::new()).unwrap();
+    let sup2_bg = std::sync::Arc::clone(&sup2);
+    let t = std::thread::spawn(move || {
+        sup2_bg
+            .dispatch(&make_cmd("h1", "ext_hang", "site_b", json!({})), "site_b")
+            .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    let overflow = sup2
+        .dispatch(&make_cmd("h2", "ext_echo", "site_b", json!({})), "site_b")
+        .unwrap();
+    let _ = t.join();
+    // Either h2 timed out waiting for the 1 concurrency slot, or succeeded right after h1 was killed;
+    // when it fails under contention, the message must be the concurrency limit error.
+    if overflow.status != "ok" {
+        assert!(
+            overflow
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("concurrency limit"),
+            "unexpected overflow error: {:?}",
+            overflow.error
+        );
+    }
 }

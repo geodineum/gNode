@@ -163,11 +163,11 @@ fn minify_html(content: &str) -> Result<String, MinifyError> {
         // Inside raw/preformatted blocks, copy verbatim until matching closing tag.
         if let Some(tag) = preserve_tag {
             if bytes[i] == b'<' && i + 2 + tag.len() < len && bytes[i + 1] == b'/' {
-                let candidate = &content[i + 2..];
-                if candidate.len() > tag.len()
-                    && candidate[..tag.len()].eq_ignore_ascii_case(tag)
+                let cand_bytes = &bytes[i + 2..];
+                if cand_bytes.len() > tag.len()
+                    && cand_bytes[..tag.len()].eq_ignore_ascii_case(tag.as_bytes())
                     && matches!(
-                        candidate.as_bytes()[tag.len()],
+                        cand_bytes[tag.len()],
                         b'>' | b' ' | b'\t' | b'\r' | b'\n'
                     )
                 {
@@ -247,17 +247,17 @@ fn minify_html(content: &str) -> Result<String, MinifyError> {
             pending_space = false;
             in_tag = true;
             // Detect opening of a whitespace-preserving tag.
-            let after = &content[i + 1..];
+            let after_bytes = &bytes[i + 1..];
             for &pt in &PRESERVE_TAGS {
-                if after.len() > pt.len()
-                    && after[..pt.len()].eq_ignore_ascii_case(pt)
+                if after_bytes.len() > pt.len()
+                    && after_bytes[..pt.len()].eq_ignore_ascii_case(pt.as_bytes())
                     && matches!(
-                        after.as_bytes()[pt.len()],
+                        after_bytes[pt.len()],
                         b'>' | b' ' | b'\t' | b'\r' | b'\n'
                     )
                 {
                     // Find closing `>` of this opening tag first; preserve body after it.
-                    if let Some(gt) = after.find('>') {
+                    if let Some(gt) = after_bytes.iter().position(|&b| b == b'>') {
                         let open_slice = &content[i..i + 1 + gt + 1];
                         out.push_str(open_slice);
                         i += 1 + gt + 1;
@@ -466,5 +466,14 @@ mod tests {
 
         // Verify it's still valid JSON
         assert!(serde_json::from_str::<serde_json::Value>(&minified).is_ok());
+    }
+
+    #[test]
+    fn test_minify_html_multibyte_utf8_after_tag_delimiters_no_panic() {
+        let tricky = "<ééé>  Hello   世界  </ééé><pre>keep  </ééé>  spaces</pre><script>let x = 'ü';</script>";
+        let (minified, _) = minify_safe(tricky, "text/html");
+        assert!(minified.contains("世界"));
+        assert!(minified.contains("keep  </ééé>  spaces"));
+        assert!(minified.contains("let x = 'ü';"));
     }
 }

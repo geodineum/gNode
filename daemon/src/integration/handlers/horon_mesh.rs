@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lazy_static::lazy_static;
 use log::debug;
@@ -37,13 +37,29 @@ lazy_static! {
         Mutex::new(HashMap::new());
 }
 
+static EPHEMERAL_HORON_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+
 fn projection_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("GNODE_HORON_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir.trim());
         }
     }
-    std::env::temp_dir().join("gnode-horon")
+    EPHEMERAL_HORON_DIR
+        .get_or_init(|| {
+            let td = tempfile::Builder::new()
+                .prefix("gnode-horon-")
+                .tempdir()
+                .expect("failed to create ephemeral Horon topology directory");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o700));
+            }
+            td
+        })
+        .path()
+        .to_path_buf()
 }
 
 /// Obtain (or lazily open) the persistent `HoronTopologyProjection` for `constellation_name`.
@@ -228,22 +244,17 @@ pub fn register(
     });
 }
 
-fn sync_projection(
+fn sync_projection_from_valkey(
     conn: &mut Connection,
     site_id: &str,
     constellation_override: Option<&str>,
-    inline_entities: Option<&[crate::horon_mesh::MeshEntity]>,
 ) -> Result<(Arc<HoronTopologyProjection>, String), String> {
     let c = match constellation_override {
         Some(name) if !name.is_empty() => crate::constellation::Constellation::new(name),
         _ => crate::constellation::for_entity(conn, site_id),
     };
     let proj = projection_for(&c.name)?;
-    if let Some(entities) = inline_entities {
-        proj.sync_entities(entities)?;
-    } else {
-        proj.sync_from_valkey(conn, &c.key())?;
-    }
+    proj.sync_from_valkey(conn, &c.key())?;
     Ok((proj, c.name))
 }
 
@@ -260,7 +271,12 @@ pub fn handle_stratified_discover(
         Ok(p) => p,
         Err(e) => return CommandResult::error(format!("Invalid stratified_discover parameters: {}", e)),
     };
-    let (proj, _) = match sync_projection(conn, site_id, None, params.entities.as_deref()) {
+    if params.entities.is_some() {
+        return CommandResult::error(
+            "stratified_discover does not accept caller-supplied entities (use operator topology_what_if for speculative runs)",
+        );
+    }
+    let (proj, _) = match sync_projection_from_valkey(conn, site_id, None) {
         Ok(x) => x,
         Err(e) => return CommandResult::error(e),
     };
@@ -283,7 +299,12 @@ pub fn handle_pareto_discover(
         Ok(p) => p,
         Err(e) => return CommandResult::error(format!("Invalid pareto_discover parameters: {}", e)),
     };
-    let (proj, _) = match sync_projection(conn, site_id, None, params.entities.as_deref()) {
+    if params.entities.is_some() {
+        return CommandResult::error(
+            "pareto_discover does not accept caller-supplied entities (use operator topology_what_if for speculative runs)",
+        );
+    }
+    let (proj, _) = match sync_projection_from_valkey(conn, site_id, None) {
         Ok(x) => x,
         Err(e) => return CommandResult::error(e),
     };
@@ -370,11 +391,10 @@ pub fn handle_topology_what_if(
         Ok(p) => p,
         Err(e) => return CommandResult::error(format!("Invalid topology_what_if parameters: {}", e)),
     };
-    let (proj, _) = match sync_projection(
+    let (proj, _) = match sync_projection_from_valkey(
         conn,
         site_id,
         params.constellation.as_deref(),
-        params.query.entities.as_deref(),
     ) {
         Ok(x) => x,
         Err(e) => return CommandResult::error(e),

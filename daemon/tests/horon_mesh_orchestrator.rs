@@ -540,4 +540,16 @@ fn what_if_simulation_computes_routing_diff_without_mutating_live_topology() {
         live_before["receipt"]["receipt_hash"],
         "live topology must be completely unaffected by speculative what-if simulation"
     );
+
+    // Query DoS guard: > 64 filters rejected cleanly
+    let mut too_many = MeshQueryParams::default();
+    for i in 0..65 {
+        too_many.filters.push(FilterSpec {
+            key: format!("k{}", i),
+            op: "present".into(),
+            value: None,
+            values: vec![],
+        });
+    }
+    assert!(too_many.build_query().is_err());
 }
