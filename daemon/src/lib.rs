@@ -53,6 +53,8 @@ pub mod unified_config;
 pub mod ext_author;
 // Runtime signed-extension verifier (mirrors build.rs; used by the Lua loader)
 pub mod ext_verify;
+// Out-of-process Ed25519-verified extension supervisor (gnode-ext-ipc-v1)
+pub mod ext_supervisor;
 
 // Extension manager for optional feature discovery and introspection
 pub mod extensions;

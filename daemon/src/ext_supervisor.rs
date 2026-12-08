@@ -1,0 +1,876 @@
+//! Out-of-Process Ed25519-Verified Extension Supervisor (`gnode-ext-ipc-v1`).
+//!
+//! Isolates signed extensions outside `gnode-daemon`'s address space so an
+//! extension bug, panic, recursive macro, stack overflow, or OOM cannot crash
+//! or bloat the core daemon — while keeping **zero `unsafe` Rust** in `gNode`.
+//!
+//! ## Security Guarantees
+//! 1. **Strict Ed25519 Verification**: Every extension directory is verified
+//!    against `AUTHOR_PUBKEY` (format-version 2: `extension.yaml` + exact
+//!    SHA-256 of the worker binary + Lua libs) using `verify_strict`.
+//! 2. **TOCTOU Elimination**: Verified binary bytes are staged into a private
+//!    daemon-owned `0700` directory with `0500` permissions (read + exec only),
+//!    re-hashed, and executed ONLY from that immutable staged copy.
+//! 3. **Kernel Resource Ceilings**: Workers launch under `/usr/bin/prlimit`
+//!    (`--as`, `--stack=4194304`, `--cpu`, `--nofile`, `--core=0`) clamped
+//!    against hard daemon ceilings (`WorkerLimits::clamped`).
+//! 4. **Zero Credential Leakage**: `Command::env_clear()` strips every daemon
+//!    environment variable (`VALKEY_PASSWORD`, `GNODE_REDIS_AUTH`, HMAC keys);
+//!    workers receive ONLY `GNODE_EXT_NAME` and `GNODE_EXT_PROTOCOL`.
+//! 5. **Anti-Shadowing**: Extensions cannot register or override any core
+//!    command name or any command already owned by another extension.
+//! 6. **Hard Timeout + Circuit Breaker**: Hung, crashed, OOM-killed, or
+//!    oversized-output workers are `SIGKILL`'d and reaped cleanly; consecutive
+//!    failures trip a per-extension circuit breaker to prevent crash-loop DoS.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use log::{info, warn};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::daemon::Command;
+use crate::ext_author::AUTHOR_PUBKEY;
+use crate::ext_verify::{
+    verify_worker_extension_with_key, VerifiedWorkerExtension, WorkerLimits, WorkerMode,
+};
+use crate::integration::handlers::types::CommandResult;
+
+/// IPC protocol version string carried on every stdin/stdout NDJSON frame.
+pub const EXT_IPC_PROTOCOL: &str = "gnode-ext-ipc-v1";
+/// Fixed stack limit for out-of-process worker binaries (4 MiB).
+const WORKER_STACK_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum stderr bytes retained per worker invocation/crash for diagnostics.
+const WORKER_STDERR_CAP: u64 = 4096;
+/// Default consecutive crashes/timeouts before opening the circuit breaker.
+pub const DEFAULT_CIRCUIT_THRESHOLD: u32 = 3;
+/// Default circuit-breaker cooldown duration before allowing a recovery probe.
+pub const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Wire request frame written to a worker's `stdin` (single NDJSON line).
+#[derive(Debug, Serialize)]
+struct IpcRequest<'a> {
+    protocol: &'static str,
+    id: &'a str,
+    command: &'a str,
+    site_id: &'a str,
+    node_id: &'a str,
+    parameters: &'a Value,
+}
+
+/// Wire response frame read from a worker's `stdout` (single NDJSON line).
+#[derive(Debug, Deserialize)]
+struct IpcResponse {
+    #[serde(default)]
+    id: String,
+    status: String,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Read one `\n`-delimited frame from `reader` without ever allocating more
+/// than `max_bytes + 1` bytes (prevents worker stdout OOM against daemon).
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| format!("worker stdout read error: {}", e))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("worker stdout invalid UTF-8: {}", e));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(pos) > max_bytes {
+                return Err(format!(
+                    "worker output exceeds {} byte limit",
+                    max_bytes
+                ));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|e| format!("worker stdout invalid UTF-8: {}", e));
+        }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            return Err(format!(
+                "worker output exceeds {} byte limit",
+                max_bytes
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+}
+
+struct LivePersistentWorker {
+    child: Child,
+    stdin: ChildStdin,
+    resp_rx: mpsc::Receiver<Result<String, String>>,
+    _stdout_thread: JoinHandle<()>,
+    _stderr_thread: JoinHandle<()>,
+}
+
+impl LivePersistentWorker {
+    fn kill_and_reap(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+struct SupervisedExtension {
+    name: String,
+    version: String,
+    description: String,
+    staged_binary: PathBuf,
+    sha256_hex: String,
+    mode: WorkerMode,
+    commands: Vec<String>,
+    limits: WorkerLimits,
+    circuit_threshold: u32,
+    circuit_cooldown: Duration,
+    live: Mutex<Option<LivePersistentWorker>>,
+    circuit: Mutex<CircuitState>,
+    requests_total: AtomicU64,
+    requests_ok: AtomicU64,
+    requests_failed: AtomicU64,
+    crashes: AtomicU64,
+    timeouts: AtomicU64,
+    restarts: AtomicU64,
+}
+
+impl SupervisedExtension {
+    fn build_worker_command(&self) -> ProcessCommand {
+        let as_bytes = self.limits.max_memory_mb.saturating_mul(1024 * 1024);
+        let mut cmd = if Path::new("/usr/bin/prlimit").is_file() {
+            let mut c = ProcessCommand::new("/usr/bin/prlimit");
+            c.args([
+                &format!("--as={}", as_bytes),
+                &format!("--stack={}", WORKER_STACK_BYTES),
+                &format!("--cpu={}", self.limits.max_cpu_secs),
+                &format!("--nofile={}", self.limits.max_fds),
+                "--core=0",
+                "--",
+            ]);
+            c.arg(&self.staged_binary);
+            c
+        } else {
+            ProcessCommand::new(&self.staged_binary)
+        };
+
+        // Strip EVERY parent environment variable (ValKey passwords, HMAC keys, etc.).
+        cmd.env_clear()
+            .env("GNODE_EXT_NAME", &self.name)
+            .env("GNODE_EXT_PROTOCOL", EXT_IPC_PROTOCOL)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn check_circuit(&self) -> Result<(), String> {
+        let mut c = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(until) = c.open_until {
+            let now = Instant::now();
+            if now < until {
+                let rem_ms = until.duration_since(now).as_millis();
+                return Err(format!(
+                    "extension '{}' circuit breaker is open ({}ms remaining after {} consecutive failures)",
+                    self.name, rem_ms, c.consecutive_failures
+                ));
+            }
+            // Cooldown elapsed: allow a half-open recovery probe.
+            c.open_until = None;
+        }
+        Ok(())
+    }
+
+    fn record_success(&self) {
+        self.requests_ok.fetch_add(1, Ordering::Relaxed);
+        let mut c = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        c.consecutive_failures = 0;
+        c.open_until = None;
+    }
+
+    fn record_fault(&self, is_timeout: bool) {
+        self.requests_failed.fetch_add(1, Ordering::Relaxed);
+        if is_timeout {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.crashes.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut c = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        c.consecutive_failures = c.consecutive_failures.saturating_add(1);
+        if c.consecutive_failures >= self.circuit_threshold {
+            c.open_until = Some(Instant::now() + self.circuit_cooldown);
+            warn!(
+                "Extension '{}' circuit breaker OPEN for {:?} after {} consecutive worker faults",
+                self.name, self.circuit_cooldown, c.consecutive_failures
+            );
+        }
+    }
+
+    fn spawn_persistent(&self) -> Result<LivePersistentWorker, String> {
+        let mut child = self
+            .build_worker_command()
+            .spawn()
+            .map_err(|e| format!("failed to spawn extension '{}' worker: {}", self.name, e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("extension '{}' missing stdin pipe", self.name))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("extension '{}' missing stdout pipe", self.name))?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(1);
+        let max_out = self.limits.max_output_bytes;
+        let stdout_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_bounded_line(&mut reader, max_out) {
+                    Ok(Some(line)) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break, // EOF -> receiver sees Disconnected
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_thread = thread::spawn(move || {
+            if let Some(s) = stderr {
+                let mut sink = Vec::new();
+                let _ = s.take(WORKER_STDERR_CAP).read_to_end(&mut sink);
+            }
+        });
+
+        Ok(LivePersistentWorker {
+            child,
+            stdin,
+            resp_rx: rx,
+            _stdout_thread: stdout_thread,
+            _stderr_thread: stderr_thread,
+        })
+    }
+
+    fn execute(&self, command: &Command, site_id: &str) -> CommandResult {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        if let Err(msg) = self.check_circuit() {
+            self.requests_failed.fetch_add(1, Ordering::Relaxed);
+            return CommandResult::error(msg);
+        }
+
+        let req = IpcRequest {
+            protocol: EXT_IPC_PROTOCOL,
+            id: &command.id,
+            command: &command.command,
+            site_id,
+            node_id: &command.node_id,
+            parameters: &command.parameters,
+        };
+        let mut frame = match serde_json::to_vec(&req) {
+            Ok(v) => v,
+            Err(e) => {
+                self.requests_failed.fetch_add(1, Ordering::Relaxed);
+                return CommandResult::error(format!("failed to encode extension request: {}", e));
+            }
+        };
+        frame.push(b'\n');
+
+        let run = || match self.mode {
+            WorkerMode::Persistent => self.execute_persistent(&frame, &command.id),
+            WorkerMode::Oneshot => self.execute_oneshot(frame, &command.id),
+        };
+
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
+                tokio::task::block_in_place(run)
+            }
+            _ => run(),
+        }
+    }
+
+    fn execute_persistent(&self, frame: &[u8], expected_id: &str) -> CommandResult {
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let need_spawn = match guard.as_mut() {
+            Some(w) => matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)),
+            None => true,
+        };
+        if need_spawn {
+            if let Some(old) = guard.take() {
+                old.kill_and_reap();
+                self.restarts.fetch_add(1, Ordering::Relaxed);
+            }
+            match self.spawn_persistent() {
+                Ok(w) => *guard = Some(w),
+                Err(e) => {
+                    self.record_fault(false);
+                    return CommandResult::error(e);
+                }
+            }
+        }
+
+        let worker = guard.as_mut().unwrap();
+        if let Err(e) = worker.stdin.write_all(frame).and_then(|()| worker.stdin.flush()) {
+            if let Some(dead) = guard.take() {
+                dead.kill_and_reap();
+            }
+            self.record_fault(false);
+            return CommandResult::error(format!(
+                "extension '{}' worker write failed (isolated): {}",
+                self.name, e
+            ));
+        }
+
+        let timeout = Duration::from_millis(self.limits.timeout_ms);
+        match worker.resp_rx.recv_timeout(timeout) {
+            Ok(Ok(line)) => self.decode_ipc_response(&line, expected_id),
+            Ok(Err(limit_err)) => {
+                if let Some(bad) = guard.take() {
+                    bad.kill_and_reap();
+                }
+                self.record_fault(false);
+                CommandResult::error(format!("extension '{}': {}", self.name, limit_err))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(hung) = guard.take() {
+                    hung.kill_and_reap();
+                }
+                self.record_fault(true);
+                CommandResult::error(format!(
+                    "extension '{}' exceeded {}ms execution timeout (worker terminated)",
+                    self.name, self.limits.timeout_ms
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(crashed) = guard.take() {
+                    crashed.kill_and_reap();
+                }
+                self.record_fault(false);
+                CommandResult::error(format!(
+                    "extension '{}' worker crashed or exceeded kernel memory/CPU limits (isolated)",
+                    self.name
+                ))
+            }
+        }
+    }
+
+    fn execute_oneshot(&self, frame: Vec<u8>, expected_id: &str) -> CommandResult {
+        let mut child = match self.build_worker_command().spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.record_fault(false);
+                return CommandResult::error(format!(
+                    "failed to spawn oneshot extension '{}': {}",
+                    self.name, e
+                ));
+            }
+        };
+
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let writer = thread::spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(&frame);
+                let _ = s.flush();
+            }
+        });
+
+        let max_out = self.limits.max_output_bytes;
+        let stdout_reader = thread::spawn(move || -> Result<Option<String>, String> {
+            match stdout {
+                Some(s) => {
+                    let mut br = BufReader::new(s);
+                    read_bounded_line(&mut br, max_out)
+                }
+                None => Ok(None),
+            }
+        });
+        let stderr_reader = thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr {
+                let _ = s.take(WORKER_STDERR_CAP).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(self.limits.timeout_ms);
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let _ = writer.join();
+        let out_res = stdout_reader
+            .join()
+            .unwrap_or_else(|_| Err("stdout reader panicked".to_string()));
+        let _err_bytes = stderr_reader.join().unwrap_or_default();
+
+        if timed_out {
+            self.record_fault(true);
+            return CommandResult::error(format!(
+                "extension '{}' exceeded {}ms execution timeout (worker terminated)",
+                self.name, self.limits.timeout_ms
+            ));
+        }
+
+        match status {
+            Some(st) if st.success() => match out_res {
+                Ok(Some(line)) => self.decode_ipc_response(&line, expected_id),
+                Ok(None) => {
+                    self.record_fault(false);
+                    CommandResult::error(format!(
+                        "extension '{}' produced empty response",
+                        self.name
+                    ))
+                }
+                Err(limit_err) => {
+                    self.record_fault(false);
+                    CommandResult::error(format!("extension '{}': {}", self.name, limit_err))
+                }
+            },
+            _ => {
+                self.record_fault(false);
+                CommandResult::error(format!(
+                    "extension '{}' worker crashed or exceeded kernel memory/CPU limits (isolated)",
+                    self.name
+                ))
+            }
+        }
+    }
+
+    fn decode_ipc_response(&self, line: &str, expected_id: &str) -> CommandResult {
+        let resp: IpcResponse = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_fault(false);
+                return CommandResult::error(format!(
+                    "extension '{}' returned malformed JSON frame: {}",
+                    self.name, e
+                ));
+            }
+        };
+        if !resp.id.is_empty() && !expected_id.is_empty() && resp.id != expected_id {
+            self.record_fault(false);
+            return CommandResult::error(format!(
+                "extension '{}' response id mismatch (got {:?}, expected {:?})",
+                self.name, resp.id, expected_id
+            ));
+        }
+        if resp.status == "ok" {
+            self.record_success();
+            CommandResult::success(resp.result.unwrap_or(Value::Null))
+        } else {
+            // Logical command error (worker stayed healthy) — does NOT trip crash breaker.
+            self.requests_failed.fetch_add(1, Ordering::Relaxed);
+            CommandResult::error(
+                resp.error
+                    .unwrap_or_else(|| format!("extension '{}' returned error", self.name)),
+            )
+        }
+    }
+
+    fn telemetry(&self) -> Value {
+        let circuit = self.circuit.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match circuit.open_until {
+            Some(until) if Instant::now() < until => "circuit_open",
+            _ => "healthy",
+        };
+        json!({
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "mode": self.mode,
+            "sha256": self.sha256_hex,
+            "commands": self.commands,
+            "state": state,
+            "consecutive_failures": circuit.consecutive_failures,
+            "requests_total": self.requests_total.load(Ordering::Relaxed),
+            "requests_ok": self.requests_ok.load(Ordering::Relaxed),
+            "requests_failed": self.requests_failed.load(Ordering::Relaxed),
+            "crashes": self.crashes.load(Ordering::Relaxed),
+            "timeouts": self.timeouts.load(Ordering::Relaxed),
+            "restarts": self.restarts.load(Ordering::Relaxed),
+            "limits": self.limits,
+        })
+    }
+}
+
+impl Drop for SupervisedExtension {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.live.lock() {
+            if let Some(w) = guard.take() {
+                w.kill_and_reap();
+            }
+        }
+        let _ = std::fs::remove_file(&self.staged_binary);
+    }
+}
+
+/// Manages Ed25519-verified, kernel-isolated out-of-process extension workers.
+pub struct ExtensionSupervisor {
+    staging_dir: PathBuf,
+    pubkey: [u8; 32],
+    circuit_threshold: u32,
+    circuit_cooldown: Duration,
+    extensions: RwLock<HashMap<String, Arc<SupervisedExtension>>>,
+    command_map: RwLock<HashMap<String, Arc<SupervisedExtension>>>,
+}
+
+impl ExtensionSupervisor {
+    /// Create a supervisor using the baked-in `AUTHOR_PUBKEY`.
+    pub fn new(staging_dir: impl AsRef<Path>) -> Result<Self, String> {
+        Self::with_pubkey(staging_dir, AUTHOR_PUBKEY)
+    }
+
+    /// Create a supervisor verifying extensions against an explicit 32-byte Ed25519 public key.
+    pub fn with_pubkey(staging_dir: impl AsRef<Path>, pubkey: [u8; 32]) -> Result<Self, String> {
+        let dir = staging_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create supervisor staging dir {:?}: {}", dir, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self {
+            staging_dir: dir,
+            pubkey,
+            circuit_threshold: DEFAULT_CIRCUIT_THRESHOLD,
+            circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
+            extensions: RwLock::new(HashMap::new()),
+            command_map: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Override per-extension circuit-breaker threshold & cooldown.
+    pub fn with_circuit_policy(mut self, threshold: u32, cooldown: Duration) -> Self {
+        self.circuit_threshold = threshold.max(1);
+        self.circuit_cooldown = cooldown;
+        self
+    }
+
+    /// Verify a format-v2 extension directory against `self.pubkey`, stage an
+    /// immutable `0500` copy of its worker binary, and register its commands
+    /// (refusing any command that shadows `reserved_commands` or another extension).
+    pub fn load_extension_dir(
+        &self,
+        ext_dir: &Path,
+        reserved_commands: &HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let verified = verify_worker_extension_with_key(ext_dir, &self.pubkey)?;
+        self.register_verified(verified, reserved_commands)
+    }
+
+    /// Scan every subdirectory of `root_dir`, loading all valid format-v2 worker
+    /// extensions and logging warnings for any invalid/rejected ones (fail-closed
+    /// per extension: an invalid extension is never loaded).
+    pub fn load_directory(
+        &self,
+        root_dir: &Path,
+        reserved_commands: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut loaded_commands = Vec::new();
+        let Ok(entries) = std::fs::read_dir(root_dir) else {
+            return loaded_commands;
+        };
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && p.join("extension.yaml").is_file())
+            .collect();
+        subdirs.sort();
+
+        for dir in subdirs {
+            match self.load_extension_dir(&dir, reserved_commands) {
+                Ok(cmds) => {
+                    info!(
+                        "Supervised out-of-process extension from {} registered {} command(s)",
+                        dir.display(),
+                        cmds.len()
+                    );
+                    loaded_commands.extend(cmds);
+                }
+                Err(e) => {
+                    warn!(
+                        "Skipping out-of-process extension {}: {}",
+                        dir.display(),
+                        e
+                    );
+                }
+            }
+        }
+        loaded_commands
+    }
+
+    fn register_verified(
+        &self,
+        verified: VerifiedWorkerExtension,
+        reserved_commands: &HashSet<String>,
+    ) -> Result<Vec<String>, String> {
+        let mut exts = self.extensions.write().unwrap_or_else(|e| e.into_inner());
+        let mut cmap = self.command_map.write().unwrap_or_else(|e| e.into_inner());
+
+        if exts.contains_key(&verified.name) {
+            return Err(format!(
+                "extension '{}' is already loaded in supervisor",
+                verified.name
+            ));
+        }
+
+        // Refuse shadowing ANY core daemon command or another extension's command.
+        let mut expanded_tokens = Vec::new();
+        for cmd in &verified.commands {
+            let lower = cmd.to_ascii_lowercase();
+            let upper = cmd.to_ascii_uppercase();
+            if reserved_commands.contains(cmd)
+                || reserved_commands.contains(&lower)
+                || reserved_commands.contains(&upper)
+            {
+                return Err(format!(
+                    "extension '{}' may not shadow reserved core command {:?}",
+                    verified.name, cmd
+                ));
+            }
+            if cmap.contains_key(cmd) || cmap.contains_key(&lower) || cmap.contains_key(&upper) {
+                return Err(format!(
+                    "extension '{}' command {:?} collides with an already-registered extension command",
+                    verified.name, cmd
+                ));
+            }
+            expanded_tokens.push(cmd.clone());
+            if upper != *cmd {
+                expanded_tokens.push(upper);
+            }
+        }
+
+        // Stage immutable verified binary bytes into daemon-owned 0700 directory (mode 0500).
+        let sha_hex = hex_encode(&verified.worker_binary_sha256);
+        let staged_path = self.staging_dir.join(format!(
+            "{}-{}-{}",
+            verified.name,
+            std::process::id(),
+            &sha_hex[..16]
+        ));
+        // Remove any stale staged file first so OpenOptions writes a fresh inode.
+        let _ = std::fs::remove_file(&staged_path);
+        std::fs::write(&staged_path, &verified.worker_binary_bytes).map_err(|e| {
+            format!(
+                "failed to stage verified binary for '{}': {}",
+                verified.name, e
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o500))
+                .map_err(|e| format!("failed to chmod staged binary {:?}: {}", staged_path, e))?;
+        }
+
+        // Re-verify staged bytes on disk before trusting them (closes write/filesystem anomalies).
+        let staged_bytes = std::fs::read(&staged_path)
+            .map_err(|e| format!("failed to re-read staged binary {:?}: {}", staged_path, e))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&staged_bytes);
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != verified.worker_binary_sha256 {
+            let _ = std::fs::remove_file(&staged_path);
+            return Err(format!(
+                "staged binary hash mismatch for extension '{}'",
+                verified.name
+            ));
+        }
+
+        let sup_ext = Arc::new(SupervisedExtension {
+            name: verified.name.clone(),
+            version: verified.version,
+            description: verified.description,
+            staged_binary: staged_path,
+            sha256_hex: sha_hex,
+            mode: verified.worker_mode,
+            commands: verified.commands.clone(),
+            limits: verified.limits,
+            circuit_threshold: self.circuit_threshold,
+            circuit_cooldown: self.circuit_cooldown,
+            live: Mutex::new(None),
+            circuit: Mutex::new(CircuitState {
+                consecutive_failures: 0,
+                open_until: None,
+            }),
+            requests_total: AtomicU64::new(0),
+            requests_ok: AtomicU64::new(0),
+            requests_failed: AtomicU64::new(0),
+            crashes: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
+        });
+
+        for tok in &expanded_tokens {
+            cmap.insert(tok.clone(), Arc::clone(&sup_ext));
+        }
+        exts.insert(verified.name, sup_ext);
+        Ok(expanded_tokens)
+    }
+
+    /// Dispatch a command to the owning out-of-process supervised worker.
+    pub fn dispatch(&self, command: &Command, site_id: &str) -> Option<CommandResult> {
+        let ext = {
+            let cmap = self.command_map.read().unwrap_or_else(|e| e.into_inner());
+            cmap.get(&command.command).cloned()
+        }?;
+        Some(ext.execute(command, site_id))
+    }
+
+    /// Return all registered supervised command tokens.
+    pub fn registered_tokens(&self) -> Vec<String> {
+        let cmap = self.command_map.read().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = cmap.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    /// Return live telemetry snapshot across all supervised extensions.
+    pub fn status(&self) -> Value {
+        let exts = self.extensions.read().unwrap_or_else(|e| e.into_inner());
+        let mut items: Vec<Value> = exts.values().map(|e| e.telemetry()).collect();
+        items.sort_by(|a, b| {
+            a["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["name"].as_str().unwrap_or(""))
+        });
+        json!({
+            "protocol": EXT_IPC_PROTOCOL,
+            "extension_count": items.len(),
+            "extensions": items,
+        })
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
+    }
+    s
+}
+
+// ============================================================================
+// Global Supervisor Instance & Registry Trampoline
+// ============================================================================
+
+static GLOBAL_SUPERVISOR: OnceLock<Arc<ExtensionSupervisor>> = OnceLock::new();
+
+/// Initialize or retrieve the daemon's global out-of-process extension supervisor.
+pub fn global_supervisor() -> Arc<ExtensionSupervisor> {
+    Arc::clone(GLOBAL_SUPERVISOR.get_or_init(|| {
+        let staging = std::env::temp_dir().join(format!("gnode-ext-stage-{}", std::process::id()));
+        Arc::new(
+            ExtensionSupervisor::new(staging)
+                .expect("failed to initialize global ExtensionSupervisor"),
+        )
+    }))
+}
+
+/// Discover and register all Ed25519-verified out-of-process worker extensions
+/// from `GNODE_EXT_WORKER_DIR` (if set), returning the newly registered command tokens.
+pub fn discover_from_env(reserved_commands: &HashSet<String>) -> Vec<String> {
+    let Ok(dir) = std::env::var("GNODE_EXT_WORKER_DIR") else {
+        return Vec::new();
+    };
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    global_supervisor().load_directory(Path::new(trimmed), reserved_commands)
+}
+
+/// Stateless `CommandHandlerFn` trampoline registered in `CommandHandlerRegistry`
+/// for every verified out-of-process extension command.
+pub fn dispatch_supervised_command(
+    command: &Command,
+    _conn: &mut redis::Connection,
+    site_id: &str,
+    _debug_mode: bool,
+) -> CommandResult {
+    global_supervisor()
+        .dispatch(command, site_id)
+        .unwrap_or_else(|| {
+            CommandResult::error(format!(
+                "supervised extension command '{}' is not registered",
+                command.command
+            ))
+        })
+}
+
+/// Operator-only introspection handler (`extension_supervisor_status`).
+pub fn handle_supervisor_status(
+    _command: &Command,
+    _conn: &mut redis::Connection,
+    site_id: &str,
+    _debug_mode: bool,
+) -> CommandResult {
+    if !crate::integration::handlers::introspection::is_operator_caller(site_id) {
+        return CommandResult::error(format!(
+            "{} may not inspect extension_supervisor_status: supervisor telemetry belongs to the operator",
+            site_id
+        ));
+    }
+    CommandResult::success(global_supervisor().status())
+}

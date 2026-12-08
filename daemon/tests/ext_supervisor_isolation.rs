@@ -1,0 +1,400 @@
+//! End-to-end adversarial isolation tests for gNode's Out-of-Process
+//! Ed25519-Verified Extension Supervisor (`ext_supervisor` + `ext_verify` v2).
+//!
+//! Spawns the real compiled `gnode-ext-worker-ref` binary under kernel
+//! `/usr/bin/prlimit` ceilings + `env_clear()` and proves:
+//! 1. Strict Ed25519 signature verification (rejects forged sig, tampered
+//!    binary, tampered manifest, wrong key, symlinked binary, core shadowing).
+//! 2. Zero credential leakage (`env_clear()` hides all parent secrets).
+//! 3. Crash isolation (`SIGABRT`) + automatic clean restart with new PID.
+//! 4. Memory bomb (`256 MiB` allocation under `64 MiB` `RLIMIT_AS`) kills ONLY
+//!    the worker; daemon remains healthy and serves the next call immediately.
+//! 5. Hung worker (`30s` sleep under `250ms` timeout) is `SIGKILL`'d promptly.
+//! 6. Oversized output (`256 KiB` under `16 KiB` cap) is rejected safely.
+//! 7. Per-extension circuit breaker opens after N consecutive crashes and
+//!    recovers cleanly after cooldown.
+//! 8. Both `persistent` and `oneshot` isolation modes work end-to-end.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ed25519_dalek::SigningKey;
+use gnode::daemon::Command;
+use gnode::ext_supervisor::ExtensionSupervisor;
+use gnode::ext_verify::{sign_worker_extension, verify_extension_with_key};
+use gnode::integration::tenant_guard;
+use serde_json::json;
+
+fn ref_worker_binary() -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_BIN_EXE_gnode-ext-worker-ref"));
+    assert!(p.is_file(), "reference worker binary missing at {:?}", p);
+    p
+}
+
+fn make_cmd(id: &str, command: &str, site_id: &str, parameters: serde_json::Value) -> Command {
+    Command {
+        id: id.to_string(),
+        command: command.to_string(),
+        parameters,
+        site_id: site_id.to_string(),
+        node_id: "node-alpha".to_string(),
+        timestamp: 0.0,
+    }
+}
+
+fn build_signed_ext(
+    root: &Path,
+    name: &str,
+    mode: &str,
+    commands: &[&str],
+    limits_yaml: &str,
+    signing_seed: &[u8; 32],
+) -> PathBuf {
+    let ext_dir = root.join(name);
+    let bin_dir = ext_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let dst_bin = bin_dir.join("worker");
+    std::fs::copy(ref_worker_binary(), &dst_bin).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dst_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cmds_yaml: String = commands
+        .iter()
+        .map(|c| format!("  - {}\n", c))
+        .collect();
+    let manifest = format!(
+        "name: {name}\n\
+         version: \"1.0.0\"\n\
+         description: \"Adversarial test worker\"\n\
+         worker_binary: bin/worker\n\
+         worker_mode: {mode}\n\
+         commands:\n\
+         {cmds_yaml}\
+         limits:\n\
+         {limits_yaml}\
+         enabled: true\n"
+    );
+    std::fs::write(ext_dir.join("extension.yaml"), manifest).unwrap();
+    let sig = sign_worker_extension(&ext_dir, signing_seed).unwrap();
+    std::fs::write(ext_dir.join("extension.sig"), sig).unwrap();
+    ext_dir
+}
+
+#[test]
+fn ed25519_verification_rejects_tampering_symlinks_and_core_shadowing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x33u8; 32];
+    let pubkey = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+    let wrong_pubkey = SigningKey::from_bytes(&[0x44u8; 32])
+        .verifying_key()
+        .to_bytes();
+
+    let ext_dir = build_signed_ext(
+        tmp.path(),
+        "demo_ext",
+        "persistent",
+        &["ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 1000\n",
+        &seed,
+    );
+
+    // 1. Valid signature passes `verify_extension_with_key`
+    assert_eq!(
+        verify_extension_with_key(&ext_dir, &pubkey).unwrap(),
+        "demo_ext"
+    );
+    // Wrong public key fails strictly
+    assert!(verify_extension_with_key(&ext_dir, &wrong_pubkey).is_err());
+
+    // 2. Core command shadowing is refused by supervisor
+    let mut reserved = HashSet::new();
+    reserved.insert("ping".to_string());
+    let shadow_ext = build_signed_ext(
+        tmp.path(),
+        "shadow_ext",
+        "persistent",
+        &["ping"],
+        "  max_memory_mb: 64\n",
+        &seed,
+    );
+    let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage"), pubkey).unwrap();
+    let err = sup.load_extension_dir(&shadow_ext, &reserved).unwrap_err();
+    assert!(
+        err.contains("shadow reserved core command"),
+        "unexpected error: {}",
+        err
+    );
+
+    // 3. Flip 1 bit in signature -> rejected
+    let sig_path = ext_dir.join("extension.sig");
+    let mut sig = std::fs::read(&sig_path).unwrap();
+    sig[0] ^= 0x01;
+    std::fs::write(&sig_path, &sig).unwrap();
+    assert!(sup.load_extension_dir(&ext_dir, &reserved).is_err());
+    // Restore valid sig
+    sig[0] ^= 0x01;
+    std::fs::write(&sig_path, &sig).unwrap();
+
+    // 4. Flip 1 byte in worker binary after signing -> rejected
+    let bin_path = ext_dir.join("bin/worker");
+    let orig_bin = std::fs::read(&bin_path).unwrap();
+    let mut tampered = orig_bin.clone();
+    tampered.push(0x00);
+    std::fs::write(&bin_path, &tampered).unwrap();
+    assert!(sup.load_extension_dir(&ext_dir, &reserved).is_err());
+    std::fs::write(&bin_path, &orig_bin).unwrap();
+
+    // 5. Modify extension.yaml after signing -> rejected
+    let mf_path = ext_dir.join("extension.yaml");
+    let orig_mf = std::fs::read(&mf_path).unwrap();
+    std::fs::write(&mf_path, format!("{}# tampered\n", String::from_utf8_lossy(&orig_mf))).unwrap();
+    assert!(sup.load_extension_dir(&ext_dir, &reserved).is_err());
+    std::fs::write(&mf_path, &orig_mf).unwrap();
+
+    // 6. Symlinked worker binary -> refused even before hashing
+    #[cfg(unix)]
+    {
+        let sym_dir = tmp.path().join("sym_ext");
+        std::fs::create_dir_all(sym_dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink(ref_worker_binary(), sym_dir.join("bin/worker")).unwrap();
+        std::fs::write(sym_dir.join("extension.yaml"), &orig_mf).unwrap();
+        std::fs::write(sym_dir.join("extension.sig"), &sig).unwrap();
+        let sym_err = sup.load_extension_dir(&sym_dir, &reserved).unwrap_err();
+        assert!(sym_err.contains("symlink"), "expected symlink error, got: {}", sym_err);
+    }
+
+    // 7. Tenant guard blocks `extension_supervisor_status` across all spellings
+    for spelling in [
+        "extension_supervisor_status",
+        "EXTENSION_SUPERVISOR_STATUS",
+        "extensionSupervisorStatus",
+    ] {
+        assert!(
+            tenant_guard::refusal("site_a", spelling, &json!({})).is_some(),
+            "tenant must be refused {}",
+            spelling
+        );
+    }
+}
+
+#[test]
+fn persistent_worker_isolates_crashes_oom_hangs_oversized_output_and_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x55u8; 32];
+    let pubkey = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+
+    let ext_dir = build_signed_ext(
+        tmp.path(),
+        "isolated_persist",
+        "persistent",
+        &[
+            "ext_echo",
+            "ext_env_probe",
+            "ext_error",
+            "ext_crash_abort",
+            "ext_oom_bomb",
+            "ext_hang",
+            "ext_oversized_output",
+        ],
+        "  max_memory_mb: 64\n  max_cpu_secs: 2\n  timeout_ms: 250\n  max_output_bytes: 16384\n  max_fds: 16\n",
+        &seed,
+    );
+
+    let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage"), pubkey)
+        .unwrap()
+        .with_circuit_policy(5, Duration::from_millis(200));
+    let reserved = HashSet::new();
+    let tokens = sup.load_extension_dir(&ext_dir, &reserved).unwrap();
+    assert!(tokens.contains(&"ext_echo".to_string()));
+    assert!(tokens.contains(&"EXT_ECHO".to_string()));
+
+    // 1. Healthy persistent echo + same PID across calls
+    let r1 = sup
+        .dispatch(&make_cmd("c1", "ext_echo", "site_a", json!({"n": 1})), "site_a")
+        .unwrap();
+    assert_eq!(r1.status, "ok", "echo failed: {:?}", r1.error);
+    let pid1 = r1.result.as_ref().unwrap()["pid"].as_u64().unwrap();
+    let r2 = sup
+        .dispatch(&make_cmd("c2", "EXT_ECHO", "site_a", json!({"n": 2})), "site_a")
+        .unwrap();
+    assert_eq!(r2.status, "ok");
+    assert_eq!(
+        r2.result.as_ref().unwrap()["pid"].as_u64().unwrap(),
+        pid1,
+        "persistent worker should reuse same OS process while healthy"
+    );
+
+    // 2. Zero environment secret leakage (only GNODE_EXT_NAME and GNODE_EXT_PROTOCOL visible)
+    let env_res = sup
+        .dispatch(&make_cmd("c3", "ext_env_probe", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_eq!(env_res.status, "ok");
+    let keys: Vec<String> = env_res.result.as_ref().unwrap()["env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            "GNODE_EXT_NAME".to_string(),
+            "GNODE_EXT_PROTOCOL".to_string()
+        ],
+        "worker must receive ZERO parent environment variables"
+    );
+
+    // 3. Logical error keeps worker alive (same PID, zero crashes)
+    let err_res = sup
+        .dispatch(&make_cmd("c4", "ext_error", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_ne!(err_res.status, "ok");
+    let r_after_err = sup
+        .dispatch(&make_cmd("c5", "ext_echo", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_eq!(r_after_err.status, "ok");
+    assert_eq!(r_after_err.result.as_ref().unwrap()["pid"].as_u64().unwrap(), pid1);
+
+    // 4. Hard crash (`SIGABRT`) kills ONLY worker -> daemon survives & restarts with new PID
+    let crash_res = sup
+        .dispatch(&make_cmd("c6", "ext_crash_abort", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_ne!(crash_res.status, "ok");
+    let r_after_crash = sup
+        .dispatch(&make_cmd("c7", "ext_echo", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_eq!(r_after_crash.status, "ok");
+    let pid2 = r_after_crash.result.as_ref().unwrap()["pid"].as_u64().unwrap();
+    assert_ne!(pid2, pid1, "crashed worker must be replaced by a fresh process");
+
+    // 5. 256 MiB OOM bomb under 64 MiB `prlimit --as` -> kernel kills ONLY worker
+    let oom_res = sup
+        .dispatch(&make_cmd("c8", "ext_oom_bomb", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_ne!(oom_res.status, "ok", "OOM bomb must fail inside 64 MiB worker");
+    let r_after_oom = sup
+        .dispatch(&make_cmd("c9", "ext_echo", "site_a", json!({})), "site_a")
+        .unwrap();
+    assert_eq!(r_after_oom.status, "ok", "daemon must recover immediately after worker OOM");
+
+    // 6. 30-second hang under 250ms timeout -> killed cleanly in < 1.5s
+    let t0 = Instant::now();
+    let hang_res = sup
+        .dispatch(&make_cmd("c10", "ext_hang", "site_a", json!({})), "site_a")
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_ne!(hang_res.status, "ok");
+    assert!(
+        hang_res.error.as_deref().unwrap_or("").contains("timeout"),
+        "expected timeout error, got: {:?}",
+        hang_res.error
+    );
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "hung worker should be SIGKILL'd promptly, took {:?}",
+        elapsed
+    );
+
+    // 7. Oversized 256 KiB output under 16 KiB cap -> rejected & worker reset
+    let big_res = sup
+        .dispatch(
+            &make_cmd("c11", "ext_oversized_output", "site_a", json!({})),
+            "site_a",
+        )
+        .unwrap();
+    assert_ne!(big_res.status, "ok");
+    assert!(
+        big_res.error.as_deref().unwrap_or("").contains("byte limit"),
+        "expected output limit error, got: {:?}",
+        big_res.error
+    );
+
+    // Final healthy check + telemetry verification
+    let final_ok = sup
+        .dispatch(&make_cmd("c12", "ext_echo", "site_a", json!({"ok": true})), "site_a")
+        .unwrap();
+    assert_eq!(final_ok.status, "ok");
+    let st = sup.status();
+    let ext_st = &st["extensions"][0];
+    assert_eq!(ext_st["name"], "isolated_persist");
+    assert_eq!(ext_st["state"], "healthy");
+    assert!(ext_st["crashes"].as_u64().unwrap() >= 3);
+    assert_eq!(ext_st["timeouts"].as_u64().unwrap(), 1);
+}
+
+#[test]
+fn oneshot_mode_and_circuit_breaker_prevent_crash_loop_dos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = [0x66u8; 32];
+    let pubkey = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+
+    let ext_dir = build_signed_ext(
+        tmp.path(),
+        "isolated_oneshot",
+        "oneshot",
+        &["ext_echo", "ext_crash_abort"],
+        "  max_memory_mb: 64\n  timeout_ms: 500\n",
+        &seed,
+    );
+
+    let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage"), pubkey)
+        .unwrap()
+        .with_circuit_policy(2, Duration::from_millis(150));
+    sup.load_extension_dir(&ext_dir, &HashSet::new()).unwrap();
+
+    // Oneshot spawns a fresh process per call -> distinct PIDs
+    let a = sup
+        .dispatch(&make_cmd("o1", "ext_echo", "site_b", json!({})), "site_b")
+        .unwrap();
+    let b = sup
+        .dispatch(&make_cmd("o2", "ext_echo", "site_b", json!({})), "site_b")
+        .unwrap();
+    assert_eq!(a.status, "ok");
+    assert_eq!(b.status, "ok");
+    assert_ne!(
+        a.result.as_ref().unwrap()["pid"].as_u64().unwrap(),
+        b.result.as_ref().unwrap()["pid"].as_u64().unwrap(),
+        "oneshot mode must spawn a fresh OS process for every request"
+    );
+
+    // 2 consecutive crashes trip the circuit breaker (threshold = 2)
+    assert_ne!(
+        sup.dispatch(&make_cmd("o3", "ext_crash_abort", "site_b", json!({})), "site_b")
+            .unwrap()
+            .status,
+        "ok"
+    );
+    assert_ne!(
+        sup.dispatch(&make_cmd("o4", "ext_crash_abort", "site_b", json!({})), "site_b")
+            .unwrap()
+            .status,
+        "ok"
+    );
+
+    // Next call fails fast with circuit_open without spawning a worker
+    let open = sup
+        .dispatch(&make_cmd("o5", "ext_echo", "site_b", json!({})), "site_b")
+        .unwrap();
+    assert_ne!(open.status, "ok");
+    assert!(
+        open.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("circuit breaker is open"),
+        "expected open circuit breaker, got: {:?}",
+        open.error
+    );
+    assert_eq!(sup.status()["extensions"][0]["state"], "circuit_open");
+
+    // After cooldown elapses, half-open recovery probe succeeds and closes the circuit
+    std::thread::sleep(Duration::from_millis(180));
+    let recovered = sup
+        .dispatch(&make_cmd("o6", "ext_echo", "site_b", json!({})), "site_b")
+        .unwrap();
+    assert_eq!(recovered.status, "ok", "expected recovery after cooldown: {:?}", recovered.error);
+    assert_eq!(sup.status()["extensions"][0]["state"], "healthy");
+}

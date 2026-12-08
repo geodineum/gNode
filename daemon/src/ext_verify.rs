@@ -1,32 +1,160 @@
-//! Runtime verification of signed extensions — the EXACT counterpart of the
-//! build-time check in `build.rs` (`verify_and_stage` / `build_canonical_hashes`).
+//! Runtime verification of signed extensions — supporting BOTH:
+//! - **Format v1** (legacy compile-time staged handlers + Lua libs, matching
+//!   `build.rs::build_canonical_hashes` byte-for-byte), and
+//! - **Format v2** (out-of-process Ed25519-verified worker binaries executed
+//!   under kernel resource isolation by `ext_supervisor`).
 //!
-//! Both verifiers MUST agree byte-for-byte on the canonical-hashes form and use
-//! the same Ed25519 author key (`ext_author::AUTHOR_PUBKEY`). This module lets
-//! the Lua loader (`scripts/load-valkey-functions.sh`) verify an extension via
-//! `gnode-daemon verify-extension <dir>` — one signing scheme across build and
-//! load — instead of a divergent openssl/`manifest.yaml` scheme that the
-//! extensions never carried (which silently skipped every extension's Lua libs).
-//!
-//! If you change the canonical form here, change `build.rs::build_canonical_hashes`
-//! identically (and re-sign every extension), or signatures will diverge.
+//! Both verifiers use strict RFC 8032 Ed25519 verification (`verify_strict`,
+//! rejecting malleable and small-order signatures) against `ext_author::AUTHOR_PUBKEY`
+//! (or an explicit verifying key in tests).
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ext_author::AUTHOR_PUBKEY;
 
-/// Subset of `extension.yaml` that participates in the canonical hashes.
+/// Execution isolation mode for an out-of-process extension worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMode {
+    /// Long-lived supervised child process exchanging NDJSON (`gnode-ext-ipc-v1`)
+    /// frames over stdin/stdout; auto-restarted on crash/timeout with circuit breaker.
+    #[default]
+    Persistent,
+    /// Fresh OS process spawned per command invocation (zero cross-request state).
+    Oneshot,
+}
+
+/// Optional resource limits declared in `extension.yaml` for a v2 worker.
+///
+/// The supervisor clamps every limit against hard daemon ceilings so an
+/// extension manifest can ONLY tighten limits, never widen them beyond policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLimits {
+    #[serde(default = "default_max_memory_mb")]
+    pub max_memory_mb: u64,
+    #[serde(default = "default_max_cpu_secs")]
+    pub max_cpu_secs: u64,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default = "default_max_fds")]
+    pub max_fds: u64,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+}
+
+fn default_max_memory_mb() -> u64 {
+    128
+}
+fn default_max_cpu_secs() -> u64 {
+    5
+}
+fn default_timeout_ms() -> u64 {
+    2_000
+}
+fn default_max_output_bytes() -> usize {
+    4 * 1024 * 1024
+}
+fn default_max_fds() -> u64 {
+    32
+}
+fn default_max_concurrent() -> usize {
+    4
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_mb: default_max_memory_mb(),
+            max_cpu_secs: default_max_cpu_secs(),
+            timeout_ms: default_timeout_ms(),
+            max_output_bytes: default_max_output_bytes(),
+            max_fds: default_max_fds(),
+            max_concurrent: default_max_concurrent(),
+        }
+    }
+}
+
+impl WorkerLimits {
+    /// Hard daemon ceilings that no extension manifest may exceed.
+    pub const CEILING_MEMORY_MB: u64 = 512;
+    pub const FLOOR_MEMORY_MB: u64 = 32;
+    pub const CEILING_CPU_SECS: u64 = 30;
+    pub const CEILING_TIMEOUT_MS: u64 = 15_000;
+    pub const FLOOR_TIMEOUT_MS: u64 = 50;
+    pub const CEILING_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+    pub const FLOOR_OUTPUT_BYTES: usize = 1024;
+    pub const CEILING_FDS: u64 = 128;
+    pub const FLOOR_FDS: u64 = 8;
+    pub const CEILING_CONCURRENT: usize = 32;
+
+    /// Clamp manifest-declared limits to daemon policy bounds.
+    pub fn clamped(&self) -> Self {
+        Self {
+            max_memory_mb: self
+                .max_memory_mb
+                .clamp(Self::FLOOR_MEMORY_MB, Self::CEILING_MEMORY_MB),
+            max_cpu_secs: self.max_cpu_secs.clamp(1, Self::CEILING_CPU_SECS),
+            timeout_ms: self
+                .timeout_ms
+                .clamp(Self::FLOOR_TIMEOUT_MS, Self::CEILING_TIMEOUT_MS),
+            max_output_bytes: self
+                .max_output_bytes
+                .clamp(Self::FLOOR_OUTPUT_BYTES, Self::CEILING_OUTPUT_BYTES),
+            max_fds: self.max_fds.clamp(Self::FLOOR_FDS, Self::CEILING_FDS),
+            max_concurrent: self.max_concurrent.clamp(1, Self::CEILING_CONCURRENT),
+        }
+    }
+}
+
+/// Verified metadata for a format-v2 out-of-process worker extension.
+#[derive(Debug, Clone)]
+pub struct VerifiedWorkerExtension {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub ext_dir: PathBuf,
+    pub worker_binary_rel: String,
+    pub worker_binary_path: PathBuf,
+    pub worker_binary_sha256: [u8; 32],
+    pub worker_binary_bytes: Vec<u8>,
+    pub worker_mode: WorkerMode,
+    pub commands: Vec<String>,
+    pub lua_libraries: Vec<String>,
+    pub limits: WorkerLimits,
+}
+
+/// Subset of `extension.yaml` participating in v1/v2 verification.
 #[derive(Debug, Deserialize)]
 struct ExtensionManifest {
     name: String,
     #[serde(default)]
+    version: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
     handler_files: Vec<String>,
     #[serde(default)]
     lua_libraries: Vec<String>,
+    #[serde(default)]
+    worker_binary: Option<String>,
+    #[serde(default)]
+    worker_mode: WorkerMode,
+    #[serde(default)]
+    commands: Vec<String>,
+    #[serde(default)]
+    limits: WorkerLimits,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -38,12 +166,13 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        s.push_str(&format!("{:02x}", b));
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{:02x}", b);
     }
     s
 }
 
-fn validate_identifier(s: &str) -> Result<(), String> {
+pub(crate) fn validate_identifier(s: &str) -> Result<(), String> {
     if s.is_empty() {
         return Err("empty identifier".into());
     }
@@ -63,6 +192,22 @@ fn validate_identifier(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_command_name(s: &str) -> Result<(), String> {
+    if s.is_empty() || s.len() > 64 {
+        return Err(format!("invalid command name {:?}", s));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!(
+            "command name {:?} must match [A-Za-z0-9_-]+",
+            s
+        ));
+    }
+    Ok(())
+}
+
 fn validate_handler_filename(name: &str) -> Result<(), String> {
     if name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(format!("handler filename '{}' contains path separators", name));
@@ -73,9 +218,38 @@ fn validate_handler_filename(name: &str) -> Result<(), String> {
     validate_identifier(name.trim_end_matches(".rs"))
 }
 
-/// Build the canonical-hashes text over extension.yaml + handler_files +
-/// lua_libraries. MUST match `build.rs::build_canonical_hashes` byte-for-byte.
-fn build_canonical_hashes(
+fn validate_relative_binary_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("invalid worker_binary path {:?}", rel));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!(
+            "worker_binary '{}' must be relative to the extension directory",
+            rel
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            _ => {
+                return Err(format!(
+                    "worker_binary '{}' contains disallowed path component",
+                    rel
+                ))
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("worker_binary path cannot be empty".into());
+    }
+    Ok(clean)
+}
+
+/// Build the canonical-hashes text for format-version 1 (compile-time staged handlers).
+/// MUST match `build.rs::build_canonical_hashes` byte-for-byte.
+fn build_canonical_hashes_v1(
     manifest: &ExtensionManifest,
     manifest_bytes: &[u8],
     ext_dir: &Path,
@@ -111,23 +285,80 @@ fn build_canonical_hashes(
     Ok(out)
 }
 
-/// Verify a signed extension directory exactly as build.rs does. Returns the
-/// verified extension name on success, or a human-readable reason on failure.
-pub fn verify_extension(ext_dir: &Path) -> Result<String, String> {
-    let manifest_path = ext_dir.join("extension.yaml");
-    let sig_path = ext_dir.join("extension.sig");
+/// Build the canonical-hashes text for format-version 2 (out-of-process worker binary).
+/// Returns `(canonical_text, binary_path, binary_sha256, binary_bytes)`.
+fn build_canonical_hashes_v2(
+    manifest: &ExtensionManifest,
+    manifest_bytes: &[u8],
+    ext_dir: &Path,
+    worker_rel: &str,
+) -> Result<(String, PathBuf, [u8; 32], Vec<u8>), String> {
+    let clean_rel = validate_relative_binary_path(worker_rel)?;
+    let bin_path = ext_dir.join(&clean_rel);
 
-    if !manifest_path.is_file() {
-        return Err("extension.yaml missing".into());
+    // Refuse symlinked worker binaries so an attacker cannot redirect exec outside ext_dir.
+    let sym_meta = std::fs::symlink_metadata(&bin_path)
+        .map_err(|e| format!("stat worker_binary {}: {}", bin_path.display(), e))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(format!(
+            "worker_binary {} must not be a symlink",
+            bin_path.display()
+        ));
     }
+    if !sym_meta.is_file() {
+        return Err(format!(
+            "worker_binary {} must be a regular file",
+            bin_path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = sym_meta.permissions().mode();
+        if mode & 0o002 != 0 {
+            return Err(format!(
+                "worker_binary {} must not be world-writable (mode {:o})",
+                bin_path.display(),
+                mode
+            ));
+        }
+    }
+
+    let bin_bytes = std::fs::read(&bin_path)
+        .map_err(|e| format!("read worker_binary {}: {}", bin_path.display(), e))?;
+    if bin_bytes.is_empty() {
+        return Err(format!("worker_binary {} is empty", bin_path.display()));
+    }
+    let bin_hash = sha256(&bin_bytes);
+
+    let mut out = String::new();
+    out.push_str("format-version: 2\n");
+    out.push_str(&format!("extension: {}\n", manifest.name));
+    out.push_str(&format!(
+        "extension-yaml-sha256: {}\n",
+        hex(&sha256(manifest_bytes))
+    ));
+    out.push_str(&format!("worker-binary: {} {}\n", worker_rel, hex(&bin_hash)));
+
+    let mut lua_libs = manifest.lua_libraries.clone();
+    lua_libs.sort();
+    for lua in &lua_libs {
+        validate_identifier(lua)?;
+        let path = ext_dir.join("functions").join(format!("{}.lua", lua));
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("read lua library {}: {}", path.display(), e))?;
+        out.push_str(&format!("lua-library: {} {}\n", lua, hex(&sha256(&bytes))));
+    }
+
+    Ok((out, bin_path, bin_hash, bin_bytes))
+}
+
+fn read_signature(ext_dir: &Path) -> Result<Signature, String> {
+    let sig_path = ext_dir.join("extension.sig");
     if !sig_path.is_file() {
         return Err("extension.sig missing".into());
     }
-
-    let manifest_bytes =
-        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
     let sig_bytes = std::fs::read(&sig_path).map_err(|e| format!("read extension.sig: {}", e))?;
-
     if sig_bytes.len() != Signature::BYTE_SIZE {
         return Err(format!(
             "signature is {} bytes; Ed25519 expects {}",
@@ -139,19 +370,128 @@ pub fn verify_extension(ext_dir: &Path) -> Result<String, String> {
         .as_slice()
         .try_into()
         .map_err(|_| "signature byte count mismatch".to_string())?;
-    let signature = Signature::from_bytes(&sig_arr);
+    Ok(Signature::from_bytes(&sig_arr))
+}
+
+/// Verify a signed extension directory (either format v1 or format v2) against
+/// the baked-in `AUTHOR_PUBKEY`. Returns the verified extension name on success.
+pub fn verify_extension(ext_dir: &Path) -> Result<String, String> {
+    verify_extension_with_key(ext_dir, &AUTHOR_PUBKEY)
+}
+
+/// Verify a signed extension directory (format v1 or v2) against an explicit
+/// 32-byte Ed25519 verifying key.
+pub fn verify_extension_with_key(ext_dir: &Path, pubkey: &[u8; 32]) -> Result<String, String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    if !manifest_path.is_file() {
+        return Err("extension.yaml missing".into());
+    }
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let signature = read_signature(ext_dir)?;
 
     let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
         .map_err(|e| format!("parse extension.yaml: {}", e))?;
     validate_identifier(&manifest.name)?;
 
-    let canonical = build_canonical_hashes(&manifest, &manifest_bytes, ext_dir)?;
+    let canonical = match &manifest.worker_binary {
+        Some(rel) => build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, rel)?.0,
+        None => build_canonical_hashes_v1(&manifest, &manifest_bytes, ext_dir)?,
+    };
 
-    let verifying_key = VerifyingKey::from_bytes(&AUTHOR_PUBKEY)
-        .map_err(|e| format!("AUTHOR_PUBKEY rejected by ed25519-dalek: {}", e))?;
+    let verifying_key = VerifyingKey::from_bytes(pubkey)
+        .map_err(|e| format!("verifying key rejected by ed25519-dalek: {}", e))?;
     verifying_key
         .verify_strict(canonical.as_bytes(), &signature)
         .map_err(|e| format!("signature rejected over canonical hashes: {}", e))?;
 
     Ok(manifest.name)
+}
+
+/// Strictly verify a format-v2 out-of-process worker extension against `AUTHOR_PUBKEY`.
+pub fn verify_worker_extension(ext_dir: &Path) -> Result<VerifiedWorkerExtension, String> {
+    verify_worker_extension_with_key(ext_dir, &AUTHOR_PUBKEY)
+}
+
+/// Strictly verify a format-v2 out-of-process worker extension against an explicit
+/// 32-byte Ed25519 verifying key, returning the immutable verified binary bytes
+/// ready for daemon-owned `0500` staging (eliminating TOCTOU races).
+pub fn verify_worker_extension_with_key(
+    ext_dir: &Path,
+    pubkey: &[u8; 32],
+) -> Result<VerifiedWorkerExtension, String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    if !manifest_path.is_file() {
+        return Err("extension.yaml missing".into());
+    }
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let signature = read_signature(ext_dir)?;
+
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    validate_identifier(&manifest.name)?;
+
+    if !manifest.enabled {
+        return Err(format!("extension '{}' is disabled in manifest", manifest.name));
+    }
+
+    let worker_rel = manifest.worker_binary.clone().ok_or_else(|| {
+        format!(
+            "extension '{}' does not declare worker_binary (not a format-v2 out-of-process worker)",
+            manifest.name
+        )
+    })?;
+    if manifest.commands.is_empty() {
+        return Err(format!(
+            "worker extension '{}' declares no commands",
+            manifest.name
+        ));
+    }
+    for cmd in &manifest.commands {
+        validate_command_name(cmd)?;
+    }
+
+    let (canonical, bin_path, bin_hash, bin_bytes) =
+        build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, &worker_rel)?;
+
+    let verifying_key = VerifyingKey::from_bytes(pubkey)
+        .map_err(|e| format!("verifying key rejected by ed25519-dalek: {}", e))?;
+    verifying_key
+        .verify_strict(canonical.as_bytes(), &signature)
+        .map_err(|e| format!("signature rejected over canonical hashes: {}", e))?;
+
+    Ok(VerifiedWorkerExtension {
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        ext_dir: ext_dir.to_path_buf(),
+        worker_binary_rel: worker_rel,
+        worker_binary_path: bin_path,
+        worker_binary_sha256: bin_hash,
+        worker_binary_bytes: bin_bytes,
+        worker_mode: manifest.worker_mode,
+        commands: manifest.commands,
+        lua_libraries: manifest.lua_libraries,
+        limits: manifest.limits.clamped(),
+    })
+}
+
+/// Sign a format-v2 worker extension directory with a 32-byte Ed25519 signing seed,
+/// returning the 64-byte raw signature bytes (for writing `extension.sig`).
+pub fn sign_worker_extension(ext_dir: &Path, signing_seed: &[u8; 32]) -> Result<[u8; 64], String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    validate_identifier(&manifest.name)?;
+    let worker_rel = manifest
+        .worker_binary
+        .as_deref()
+        .ok_or_else(|| "extension.yaml missing worker_binary".to_string())?;
+    let (canonical, _, _, _) =
+        build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, worker_rel)?;
+    let sk = SigningKey::from_bytes(signing_seed);
+    Ok(sk.sign(canonical.as_bytes()).to_bytes())
 }

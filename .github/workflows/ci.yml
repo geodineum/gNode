@@ -61,9 +61,9 @@ jobs:
           grep -q -- '-eval' scripts/acl-tiers.sh
           grep -q 'geodineum-comms-inbound-v1' scripts/cli/grants.sh
 
-      - name: Build isolated render worker binary
+      - name: Build isolated render & reference extension worker binaries
         working-directory: gNode/daemon
-        run: cargo build --bin gnode-render-worker
+        run: cargo build --bin gnode-render-worker --bin gnode-ext-worker-ref
 
       - name: Clippy (-D warnings, all targets)
         working-directory: gNode/daemon
@@ -76,3 +76,7 @@ jobs:
       - name: Run Horon mesh orchestrator integration tests
         working-directory: gNode/daemon
         run: cargo test --test horon_mesh_orchestrator
+
+      - name: Run out-of-process extension supervisor isolation tests
+        working-directory: gNode/daemon
+        run: cargo test --test ext_supervisor_isolation

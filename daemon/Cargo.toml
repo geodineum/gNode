@@ -113,3 +113,7 @@ path = "src/main.rs"
 [[bin]]
 name = "gnode-render-worker"
 path = "src/bin/render_worker.rs"
+
+[[bin]]
+name = "gnode-ext-worker-ref"
+path = "src/bin/ext_worker_ref.rs"

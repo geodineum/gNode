@@ -86,6 +86,45 @@ impl CommandHandlerRegistry {
             debug!("Signed extensions registered: {} command(s)", added);
         }
 
+        // ---- Out-of-process Ed25519-verified extension supervisor ----
+        handlers.insert(
+            "extension_supervisor_status".to_string(),
+            crate::ext_supervisor::handle_supervisor_status as CommandHandlerFn,
+        );
+        handlers.insert(
+            "EXTENSION_SUPERVISOR_STATUS".to_string(),
+            crate::ext_supervisor::handle_supervisor_status as CommandHandlerFn,
+        );
+        desc_vec.push(CommandDescriptor {
+            name: "extension_supervisor_status",
+            category: "system",
+            description: "Live telemetry and circuit-breaker state for Ed25519-verified out-of-process extension workers (operator-only).",
+            params_schema: serde_json::json!({"type": "object", "properties": {}}),
+            returns_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "protocol": {"type": "string"},
+                    "extension_count": {"type": "integer"},
+                    "extensions": {"type": "array"}
+                }
+            }),
+            example: r#"{"cmd":"extension_supervisor_status","params":{}}"#,
+            async_capable: false,
+            lane: Lane::Concurrent,
+        });
+
+        let reserved_commands: std::collections::HashSet<String> = handlers
+            .keys()
+            .chain(async_handlers.keys())
+            .cloned()
+            .collect();
+        for tok in crate::ext_supervisor::discover_from_env(&reserved_commands) {
+            handlers.insert(
+                tok,
+                crate::ext_supervisor::dispatch_supervised_command as CommandHandlerFn,
+            );
+        }
+
         // Convert descriptor Vec to HashMap keyed by lowercase name for case-insensitive lookup
         let descriptors = desc_vec.into_iter()
             .map(|d| (d.name.to_lowercase(), d))

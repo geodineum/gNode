@@ -15,7 +15,12 @@ const REGISTER: [&str; 1] = ["register_service"];
 const DEREGISTER: [&str; 1] = ["deregister_service"];
 const EDGE_WRITE: [&str; 2] = ["topology_edge_add", "topology_edge_remove"];
 const CHANNEL_OPERATOR: [&str; 6] = ["channel_open", "direct_provision", "channel_info", "channel_list", "direct_info", "direct_list"];
-const OPERATOR_ORCHESTRATION: [&str; 3] = ["constellation_status", "topology_checkpoint", "topology_what_if"];
+const OPERATOR_ORCHESTRATION: [&str; 4] = [
+    "constellation_status",
+    "topology_checkpoint",
+    "topology_what_if",
+    "extension_supervisor_status",
+];
 const STREAM_READ: [&str; 4] = ["stream_info", "stream_group_info", "stream_consumer_info", "stream_pending"];
 const DISCOVER_ENDPOINTS: [&str; 2] = ["discover_with_endpoints", "service_endpoints"];
 
