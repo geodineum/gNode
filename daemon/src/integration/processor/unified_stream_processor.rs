@@ -197,7 +197,7 @@ pub fn initialize_unified_stream(
         .arg("GROUPS")
         .arg(&stream_key)
         .query::<Vec<redis::Value>>(conn)
-        .map_or(false, |groups| {
+        .is_ok_and(|groups| {
             for group in &groups {
                 if let redis::Value::Array(items) = group {
                     for (i, item) in items.iter().enumerate() {

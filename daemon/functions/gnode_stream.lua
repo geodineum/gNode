@@ -1796,7 +1796,7 @@ server.register_function{
         -- =============================================================================
         -- 7. Delete ALL service-namespaced keys (if include_all_namespaced is true)
         -- =============================================================================
-        -- A constellation named like the service shares its hash tag ({coursematch}
+        -- A constellation named like the service shares its hash tag ({acme}
         -- is both). Then only the service's own families go; the constellation's
         -- keys (topology, heartbeats, intents, leases, grants) are reported as kept.
         local shared = server.call('EXISTS', '{' .. service_id .. '}:gnode:constellation:meta') == 1

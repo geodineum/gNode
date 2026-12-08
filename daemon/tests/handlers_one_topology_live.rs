@@ -25,7 +25,7 @@ fn setup() -> Option<(redis::Client, Constellation)> {
     let c = Constellation::new("geodineum");
     c.publish_schema(&mut conn, &s).unwrap();
     c.ensure(&mut conn).unwrap();
-    c.register(&mut conn, &encode(&s, &Declared::new("aesir-solutions", "1", "global").word("node_role", "master")).unwrap()).unwrap();
+    c.register(&mut conn, &encode(&s, &Declared::new("node-alpha", "1", "global").word("node_role", "master")).unwrap()).unwrap();
     Some((client, c))
 }
 
@@ -37,13 +37,13 @@ fn the_sync_lane_registers_discovers_and_deregisters_by_name() {
     let r = h::register(&mut conn, "nierto_com", json!({
         "id": "gflow", "shape": "daemon", "environment": "production",
         "axes": { "protocol": ["gnode_stream"], "domain": ["workflow"], "implementation_language": "rust", "contract_version": "v2" },
-        "metadata": { "manifest": "gFlow/geodeploy.yaml" }, "on": "aesir-solutions", "capacity_weight": 2, "holds": ["infra"]
+        "metadata": { "manifest": "gFlow/geodeploy.yaml" }, "on": "node-alpha", "capacity_weight": 2, "holds": ["infra"]
     }));
     assert_eq!(r.status, "ok", "{:?}", r.error);
     let v = r.result.unwrap();
     assert_eq!(v["shape"], "3.3");
-    assert_eq!(v["placement"], "gflow@aesir-solutions");
-    assert_eq!(c.route(&mut conn, "gflow").unwrap().node, "aesir-solutions", "the placement joined the ring");
+    assert_eq!(v["placement"], "gflow@node-alpha");
+    assert_eq!(c.route(&mut conn, "gflow").unwrap().node, "node-alpha", "the placement joined the ring");
 
     let r = h::register(&mut conn, "nierto_com", json!({ "id": "nierto_com", "shape": "site", "axes": { "protocol": ["http_rest"], "domain": ["presentation"] } }));
     assert_eq!(r.status, "ok", "{:?}", r.error);
@@ -86,7 +86,7 @@ fn the_sync_lane_registers_discovers_and_deregisters_by_name() {
 async fn the_async_lane_runs_the_same_plan() {
     let Some((client, c)) = setup() else { return };
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
-    let r = h::register_async(&mut conn, "nierto_com", json!({ "id": "gschedule", "shape": "daemon", "axes": { "protocol": ["gnode_stream"], "domain": ["workflow"] }, "on": "aesir-solutions" })).await;
+    let r = h::register_async(&mut conn, "nierto_com", json!({ "id": "gschedule", "shape": "daemon", "axes": { "protocol": ["gnode_stream"], "domain": ["workflow"] }, "on": "node-alpha" })).await;
     assert_eq!(r.status, "ok", "{:?}", r.error);
     let r = h::discover_async(&mut conn, "nierto_com", json!({ "facets": { "domain": "workflow" } })).await;
     assert_eq!(r.result.unwrap()["results"][0]["service_id"], "gschedule");

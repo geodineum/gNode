@@ -396,13 +396,13 @@ mod tests {
         let p: RegisterParams = serde_json::from_value(json!({
             "id": "gflow", "shape": "daemon", "environment": "production",
             "axes": { "protocol": ["gnode_stream"], "domain": ["workflow"], "implementation_language": "rust", "contract_version": "v2", "fundamentality": 0.3 },
-            "metadata": { "manifest": "gFlow/geodeploy.yaml" }, "on": "aesir-solutions", "capacity_weight": 3, "heartbeat": "gflow",
+            "metadata": { "manifest": "gFlow/geodeploy.yaml" }, "on": "node-alpha", "capacity_weight": 3, "heartbeat": "gflow",
             "holds": ["infra"], "requires": []
         })).unwrap();
         let plan = plan_register(&s, &p).unwrap();
         assert_eq!(plan.entity.shape, "3.3");
         let (pl, pe) = plan.placement.as_ref().unwrap();
-        assert_eq!(pl.id(), "gflow@aesir-solutions");
+        assert_eq!(pl.id(), "gflow@node-alpha");
         assert_eq!(pl.weight, 3);
         assert_eq!(pe.shape, "4.2");
         assert!(plan.labels.is_some());
@@ -415,11 +415,11 @@ mod tests {
     #[test]
     fn a_site_is_placed_on_its_host_and_reads_the_host_daemon_heartbeat() {
         let s = schema();
-        let p: RegisterParams = serde_json::from_value(json!({ "id": "nierto_com", "shape": "site", "on": "aesir-solutions" })).unwrap();
+        let p: RegisterParams = serde_json::from_value(json!({ "id": "nierto_com", "shape": "site", "on": "node-alpha" })).unwrap();
         let plan = plan_register(&s, &p).unwrap();
         let (pl, _) = plan.placement.expect("a site with `on` is placed");
-        assert_eq!((pl.on.as_str(), pl.heartbeat.as_str(), pl.heartbeat_env.as_deref()), ("aesir-solutions", "gnode-daemon", Some("all")));
-        let p: RegisterParams = serde_json::from_value(json!({ "id": "gflow", "shape": "daemon", "on": "aesir-solutions" })).unwrap();
+        assert_eq!((pl.on.as_str(), pl.heartbeat.as_str(), pl.heartbeat_env.as_deref()), ("node-alpha", "gnode-daemon", Some("all")));
+        let p: RegisterParams = serde_json::from_value(json!({ "id": "gflow", "shape": "daemon", "on": "node-alpha" })).unwrap();
         let (pl, _) = plan_register(&s, &p).unwrap().placement.unwrap();
         assert_eq!((pl.heartbeat.as_str(), pl.heartbeat_env.as_deref()), ("gflow", None), "a daemon keeps its own heartbeat");
     }
@@ -431,7 +431,7 @@ mod tests {
         assert!(plan_register(&s, &p).unwrap_err().contains("by name"));
         let p: RegisterParams = serde_json::from_value(json!({ "id": "x", "shape": "pipeline" })).unwrap();
         assert!(plan_register(&s, &p).unwrap_err().contains("shape"));
-        let p: RegisterParams = serde_json::from_value(json!({ "id": "x", "shape": "node", "on": "aesir-solutions" })).unwrap();
+        let p: RegisterParams = serde_json::from_value(json!({ "id": "x", "shape": "node", "on": "node-alpha" })).unwrap();
         assert!(plan_register(&s, &p).unwrap_err().contains("heartbeat"));
         let p: RegisterParams = serde_json::from_value(json!({ "id": "x", "shape": "daemon", "axes": { "protocol": ["pigeon"] } })).unwrap();
         assert!(plan_register(&s, &p).unwrap_err().contains("vocabulary"));

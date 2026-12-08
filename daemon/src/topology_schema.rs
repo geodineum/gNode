@@ -30,18 +30,13 @@ pub enum Kind {
     Ordered,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Writer {
+    #[default]
     Provider,
     Sampler,
     Daemon,
-}
-
-impl Default for Writer {
-    fn default() -> Self {
-        Writer::Provider
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,7 +138,7 @@ pub struct TopologySchema {
 impl TopologySchema {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
-            .map_err(|e| GeometricError::Io(e))?;
+            .map_err(GeometricError::Io)?;
         let file: SchemaFile = serde_yaml::from_str(&text)
             .map_err(|e| GeometricError::Yaml(format!("{}: {}", path.display(), e)))?;
         Self::compile(file).map_err(GeometricError::Yaml)

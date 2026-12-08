@@ -15,20 +15,20 @@ fn conn() -> Option<redis::Connection> {
 }
 
 fn served() -> Vec<Constellation> {
-    vec![Constellation::new("geodineum"), Constellation::new("coursematch")]
+    vec![Constellation::new("geodineum"), Constellation::new("acme")]
 }
 
 #[test]
 #[ignore]
 fn the_heartbeat_lands_in_every_served_constellation() {
     let Some(mut conn) = conn() else { return };
-    write_daemon_heartbeats(&mut conn, &served(), "production", "aesir-solutions", 42);
-    for c in ["geodineum", "coursematch"] {
-        let key = format!("{{{}}}:gnode:heartbeat:production:gnode-daemon:aesir-solutions", c);
+    write_daemon_heartbeats(&mut conn, &served(), "production", "node-alpha", 42);
+    for c in ["geodineum", "acme"] {
+        let key = format!("{{{}}}:gnode:heartbeat:production:gnode-daemon:node-alpha", c);
         let v: Option<String> = redis::cmd("GET").arg(&key).query(&mut conn).unwrap();
         let v: serde_json::Value = serde_json::from_str(&v.unwrap_or_else(|| panic!("{} missing", key))).unwrap();
         assert_eq!(v["comp"], "gnode-daemon");
-        assert_eq!(v["node"], "aesir-solutions");
+        assert_eq!(v["node"], "node-alpha");
         let ttl: i64 = redis::cmd("TTL").arg(&key).query(&mut conn).unwrap();
         assert!(ttl > 0 && ttl <= HEARTBEAT_TTL_SECS as i64);
     }
@@ -42,12 +42,12 @@ fn the_reconciler_makes_one_pass_per_served_constellation() {
     let _: i64 = redis::cmd("HSET").arg("{geodineum}:gnode:registrations").arg("nierto_com").arg(intent("nierto_com")).query(&mut conn).unwrap();
     let _: i64 = redis::cmd("HSET").arg("{geodineum}:gnode:constellation:entities").arg("nierto_com")
         .arg(r#"{"id":"nierto_com","sh":"3.1","env":"production"}"#).query(&mut conn).unwrap();
-    let _: i64 = redis::cmd("HSET").arg("{coursematch}:gnode:registrations").arg("coursematch").arg(intent("coursematch")).query(&mut conn).unwrap();
+    let _: i64 = redis::cmd("HSET").arg("{acme}:gnode:registrations").arg("acme").arg(intent("acme")).query(&mut conn).unwrap();
 
     let passes = reconcile_served(&mut conn, &served());
-    assert_eq!(passes.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), vec!["geodineum", "coursematch"]);
+    assert_eq!(passes.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), vec!["geodineum", "acme"]);
     let geo = passes[0].1.as_ref().unwrap();
     assert_eq!((geo.examined, geo.drifted.len()), (1, 0));
     let cm = passes[1].1.as_ref().unwrap();
-    assert_eq!((cm.examined, cm.drifted.clone()), (1, vec!["coursematch".to_string()]), "absent in its own constellation is drift");
+    assert_eq!((cm.examined, cm.drifted.clone()), (1, vec!["acme".to_string()]), "absent in its own constellation is drift");
 }

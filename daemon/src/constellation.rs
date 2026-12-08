@@ -639,7 +639,7 @@ mod tests {
     fn the_node_derives_what_the_legacy_path_derived_and_never_coerces() {
         let s = schema();
         let hw = NodeHardware { is_master: true, node_type: "inference".into(), cores: 32, max_memory_mb: 128_713, axes: [("accelerator_tier".to_string(), "gpu".to_string())].into() };
-        let e = encode(&s, &declare_node("squad", &hw)).unwrap();
+        let e = encode(&s, &declare_node("node-beta", &hw)).unwrap();
         let c: BTreeMap<String, Vec<String>> = serde_json::from_str(&e.colours).unwrap();
         assert_eq!(c["node_role"], vec!["master"]);
         assert_eq!(c["valkey_mode"], vec!["primary"]);
@@ -660,12 +660,12 @@ mod tests {
     #[test]
     fn node_component_and_placement_declarations_encode() {
         let s = schema();
-        let n = encode(&s, &declare_node("aesir-solutions", &NodeHardware { is_master: true, node_type: "general".into(), cores: 8, max_memory_mb: 64_083, ..Default::default() })).unwrap();
+        let n = encode(&s, &declare_node("node-alpha", &NodeHardware { is_master: true, node_type: "general".into(), cores: 8, max_memory_mb: 64_083, ..Default::default() })).unwrap();
         assert_eq!(n.shape, "1");
         let c = encode(&s, &declare_gnode_component()).unwrap();
         assert_eq!(c.shape, "2");
-        let (p, d) = declare_gnode_placement("aesir-solutions", "0.1.4");
-        assert_eq!(p.id(), "gNode@aesir-solutions");
+        let (p, d) = declare_gnode_placement("node-alpha", "0.1.4");
+        assert_eq!(p.id(), "gNode@node-alpha");
         let e = encode(&s, &d).unwrap();
         assert_eq!(e.shape, "4.1");
         assert!(version_fraction("0.1.4") < version_fraction("0.2.0"));

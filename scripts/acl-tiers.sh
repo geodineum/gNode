@@ -6,8 +6,12 @@
 _GNODE_ACL_TIERS_SH=1
 
 # A joined node's daemon login is the master's daemon tier (acl-daemon-tier.rule) minus
-# every write to the Lua library namespace, which all constellations on the ValKey share.
-ACL_NODE_TIER_DENY=("-function|load" "-function|delete" "-function|flush" "-function|restore")
+# every write to the Lua library namespace and ad-hoc Lua execution (`eval`/`script`),
+# which all constellations on the ValKey share.
+ACL_NODE_TIER_DENY=(
+    "-function|load" "-function|delete" "-function|flush" "-function|restore"
+    "-eval" "-evalsha" "-eval_ro" "-evalsha_ro" "-script"
+)
 
 # The node tier as ACL SETUSER tokens, from the daemon-tier rule file.
 acl_node_tier() {

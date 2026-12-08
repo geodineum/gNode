@@ -359,7 +359,7 @@ echo "Setting gNode directory ownership..."
 # Production directory.
 # The DEPLOY USER owns source trees — geodeploy and installer re-runs fetch
 # and build as that user, and a gnode-owned tree breaks every later pull
-# ("cannot open .git/FETCH_HEAD: Permission denied", hit on the squad join).
+# ("cannot open .git/FETCH_HEAD: Permission denied", hit on the node-beta join).
 # The daemon only needs gnode GROUP read/traverse plus its runtime dirs
 # (logs, run — re-owned to gnode below).
 DEPLOY_OWNER="$(grep -s '^DEPLOY_USER=' /etc/geodineum/deploy.env | cut -d= -f2)"

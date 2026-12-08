@@ -110,9 +110,7 @@ mod tests {
         // The bug this pins: a 45s TTL renewed every 60s is unheld for 15s of every
         // minute, so the holder re-TAKES rather than renews and the other node can
         // win the gap.
-        assert!(LEASE_TTL_SECS >= RENEW_INTERVAL_SECS * 3,
-            "TTL {}s must cover at least three {}s renew intervals",
-            LEASE_TTL_SECS, RENEW_INTERVAL_SECS);
+        const { assert!(LEASE_TTL_SECS >= RENEW_INTERVAL_SECS * 3); }
     }
 
     /// The semantics that matter are about a SECOND node, so they need a real

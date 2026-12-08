@@ -64,7 +64,7 @@ const MAX_CORRELATION_ID: usize = 128;
 /// echoes whatever `id` it was handed, and that echo is what the reply ends up
 /// keyed on.
 ///
-/// Measured on aesir: gFlow dispatched `e2e-1786102712236`, Geodine ran the
+/// Measured on node-alpha: gFlow dispatched `e2e-1786102712236`, Geodine ran the
 /// inference and answered `1786102712245-0` — gFlow's own stream entry id. The
 /// reply landed on `{gflow}:res:1786102712245-0` while gFlow polled
 /// `{gflow}:res:e2e-1786102712236` until it gave up. The work was done and the

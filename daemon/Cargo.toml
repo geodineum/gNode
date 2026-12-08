@@ -20,10 +20,14 @@ default = []
 
 [dependencies]
 # Q64.64 fixed-point arithmetic (replaces hand-rolled Q32.32 in geometric_precision.rs)
-g_math = "0.7.3"
+g_math = "0.7.8"
+
+# Verifiable deterministic topology store + two-stage stratified shortfall / Pareto / Ed25519 checkpoints
+horon = { path = "../../horon", version = "0.19.0" }
 
 # Schema discovery: publishes config/schemas/*.yaml contracts to ValKey on startup
-geodineum-schema = { path = "../../Geodineum/lib/geodineum-schema" }
+# Vendored in-repo so clean clones build standalone without sibling repos.
+geodineum-schema = { path = "crates/geodineum-schema" }
 
 # 0.26+ required the Value enum migration (Data→BulkString, Bulk→Array,
 # Status→SimpleString) — migrated in Commit 1.15.b.
@@ -63,8 +67,7 @@ thread-id = "4.0.0" # For getting thread IDs for batch uniqueness
 rand = "0.8.5" # For random number generation in batch handling
 chrono = "0.4.23" # For timestamp formatting in logs and format transformations
 
-# Content processing (unconditional — CMS handlers stage into OUT_DIR)
-minify-html = "0.11"   # AST-based HTML minification
+# Content processing (HTML uses zero-network pure-Rust minifier in content_minifier.rs)
 lightningcss = "1.0.0-alpha.68"  # Rust-native CSS minification
 minifier = "0.2"       # Safe JS minification (AST-free but semantic-preserving)
 flate2 = "1.0"         # gzip compression/decompression
@@ -106,3 +109,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "gnode-daemon"
 path = "src/main.rs"
+
+[[bin]]
+name = "gnode-render-worker"
+path = "src/bin/render_worker.rs"

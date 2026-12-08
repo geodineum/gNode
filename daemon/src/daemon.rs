@@ -1053,7 +1053,7 @@ impl GNodeDaemon {
 
                 // The load sampler, in the mode production runs. The WorkerRegistry
                 // above lives inside `if self.single_threaded`, so a worker
-                // registered there alone is dead code on both nodes: aesir and squad
+                // registered there alone is dead code on both nodes: node-alpha and node-beta
                 // both log "Single-threaded mode: false".
                 if !self.single_threaded
                     && crate::worker::SamplerMode::from_env() != crate::worker::SamplerMode::Off {

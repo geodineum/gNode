@@ -66,6 +66,10 @@ pub mod topology_schema;
 /// The daemon's client of the one topology: encoder and typed FCALL wrappers (SPEC §4).
 pub mod constellation;
 
+/// Native `horon 0.19.0` topology projection, two-stage stratified Q64.64 discovery,
+/// exact Pareto frontiers, Ed25519 signed checkpoints, and speculative what-if simulation.
+pub mod horon_mesh;
+
 /// Placements from heartbeats and the health tick, under one lease per constellation (SPEC §5).
 pub mod constellation_worker;
 

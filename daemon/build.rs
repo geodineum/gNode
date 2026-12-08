@@ -224,8 +224,7 @@ fn verify_and_stage(
     // Build the canonical-hashes form over extension.yaml + handler_files +
     // lua_libraries. An attacker swapping any file on disk after signing
     // causes hash-mismatch, rebuild-canonical-bytes differ, signature fails.
-    let canonical =
-        build_canonical_hashes(&manifest, &manifest_bytes, ext_dir).map_err(|e| e)?;
+    let canonical = build_canonical_hashes(&manifest, &manifest_bytes, ext_dir)?;
 
     let verifying_key = VerifyingKey::from_bytes(&AUTHOR_PUBKEY)
         .map_err(|e| format!("AUTHOR_PUBKEY rejected by ed25519-dalek: {}", e))?;
@@ -393,7 +392,7 @@ fn emit_register_signed_extensions(staged: &[StagedExtension]) -> String {
          ///   );\n\
          ///\n\
          /// matching the signature of base and CMS handler modules.\n\
-         #[allow(dead_code, unused_variables)]\n\
+         #[allow(dead_code, unused_variables, clippy::ptr_arg)]\n\
          pub fn register_signed_extensions(\n\
              handlers: &mut std::collections::HashMap<String, crate::integration::command_handler::CommandHandlerFn>,\n\
              async_handlers: &mut std::collections::HashMap<String, crate::integration::command_handler::AsyncCommandHandlerFn>,\n\

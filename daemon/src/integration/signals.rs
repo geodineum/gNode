@@ -101,6 +101,7 @@ impl Edges {
 /// The payload `GNODE_SIGNAL_PUBLISH` stores. The fingerprint covers what makes a transition
 /// one transition (constellation, kind, state, subject, since), so a retry of an unconfirmed
 /// publish dedups and a later episode of the same condition does not.
+#[allow(clippy::too_many_arguments)]
 pub fn payload(constellation: &str, kind: Kind, state: &str, subject: &str, since: u64, at: u64, node: &str, detail: &serde_json::Value) -> serde_json::Value {
     let identity = format!("gnode-signal|{}|{}|{}|{}|{}|{}", SCHEMA_VERSION, constellation, kind.word(), state, subject, since);
     let fingerprint = hex::encode(Sha3_256::digest(identity.as_bytes()));
@@ -254,31 +255,31 @@ mod tests {
     #[test]
     fn a_condition_starts_once_and_a_held_one_says_nothing() {
         let mut e = Edges::new(1, 3);
-        assert_eq!(e.step(&set(&[]), &set(&["squad"])), (vec!["squad".to_string()], vec![]));
+        assert_eq!(e.step(&set(&[]), &set(&["node-beta"])), (vec!["node-beta".to_string()], vec![]));
         for _ in 0..10 {
-            assert_eq!(e.step(&set(&["squad"]), &set(&["squad"])), (vec![], vec![]));
+            assert_eq!(e.step(&set(&["node-beta"]), &set(&["node-beta"])), (vec![], vec![]));
         }
     }
 
     #[test]
     fn a_clear_needs_the_condition_gone_for_the_whole_hysteresis_and_a_return_resets_it() {
         let mut e = Edges::new(1, 3);
-        let open = set(&["squad"]);
+        let open = set(&["node-beta"]);
         assert_eq!(e.step(&open, &set(&[])).1.len(), 0);
         assert_eq!(e.step(&open, &set(&[])).1.len(), 0);
-        assert_eq!(e.step(&open, &set(&["squad"])), (vec![], vec![]), "back: the count resets");
+        assert_eq!(e.step(&open, &set(&["node-beta"])), (vec![], vec![]), "back: the count resets");
         assert_eq!(e.step(&open, &set(&[])).1.len(), 0);
         assert_eq!(e.step(&open, &set(&[])).1.len(), 0);
-        assert_eq!(e.step(&open, &set(&[])).1, vec!["squad".to_string()]);
+        assert_eq!(e.step(&open, &set(&[])).1, vec!["node-beta".to_string()]);
     }
 
     #[test]
     fn a_start_needs_consecutive_evaluations() {
         let mut e = Edges::new(2, 2);
-        assert_eq!(e.step(&set(&[]), &set(&["gflow@squad"])).0.len(), 0);
+        assert_eq!(e.step(&set(&[]), &set(&["gflow@node-beta"])).0.len(), 0);
         assert_eq!(e.step(&set(&[]), &set(&[])).0.len(), 0, "one blip is not sickness");
-        assert_eq!(e.step(&set(&[]), &set(&["gflow@squad"])).0.len(), 0);
-        assert_eq!(e.step(&set(&[]), &set(&["gflow@squad"])).0, vec!["gflow@squad".to_string()]);
+        assert_eq!(e.step(&set(&[]), &set(&["gflow@node-beta"])).0.len(), 0);
+        assert_eq!(e.step(&set(&[]), &set(&["gflow@node-beta"])).0, vec!["gflow@node-beta".to_string()]);
     }
 
     #[test]
@@ -293,10 +294,10 @@ mod tests {
     #[test]
     fn the_fingerprint_names_the_transition_not_the_moment() {
         let d = serde_json::json!({ "inflation": 3.4 });
-        let a = payload("geodineum", Kind::ScaleOut, "start", "squad", 100, 100, "aesir-solutions", &d);
-        let retry = payload("geodineum", Kind::ScaleOut, "start", "squad", 100, 130, "squad", &serde_json::json!({}));
-        let clear = payload("geodineum", Kind::ScaleOut, "clear", "squad", 100, 200, "aesir-solutions", &d);
-        let again = payload("geodineum", Kind::ScaleOut, "start", "squad", 500, 500, "aesir-solutions", &d);
+        let a = payload("geodineum", Kind::ScaleOut, "start", "node-beta", 100, 100, "node-alpha", &d);
+        let retry = payload("geodineum", Kind::ScaleOut, "start", "node-beta", 100, 130, "node-beta", &serde_json::json!({}));
+        let clear = payload("geodineum", Kind::ScaleOut, "clear", "node-beta", 100, 200, "node-alpha", &d);
+        let again = payload("geodineum", Kind::ScaleOut, "start", "node-beta", 500, 500, "node-alpha", &d);
         assert_eq!(a["fingerprint"], retry["fingerprint"]);
         assert_ne!(a["fingerprint"], clear["fingerprint"]);
         assert_ne!(a["fingerprint"], again["fingerprint"]);
@@ -305,7 +306,7 @@ mod tests {
 
     #[test]
     fn the_payload_carries_the_library_contract_fields() {
-        let p = payload("geodineum", Kind::Sick, "start", "gflow@squad", 7, 7, "aesir-solutions", &serde_json::json!({}));
+        let p = payload("geodineum", Kind::Sick, "start", "gflow@node-beta", 7, 7, "node-alpha", &serde_json::json!({}));
         for f in ["fingerprint", "producer", "schema_version", "timestamp_fp"] {
             assert!(!p[f].is_null(), "{f}");
         }

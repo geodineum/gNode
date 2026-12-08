@@ -171,40 +171,32 @@ pub fn get_memory_usage_kb() -> u64 {
 /// The daemon executes commands through one of two pipelines, declared
 /// per-command rather than per-code-path:
 ///
-/// - `Concurrent`     — async-spawned execution. The consumer-group reader
-///                hands the command to a tokio task and immediately
-///                reads the next batch. Many in-flight per consumer
-///                thread, no ordering guarantee between requests.
-///                Default for idempotent FCALL wrappers and read-only
-///                operations (registerService, geometric_discover,
-///                template_fragment, ping, etc.).
+/// - `Concurrent` — async-spawned execution. The consumer-group reader
+///   hands the command to a tokio task and immediately
+///   reads the next batch. Many in-flight per consumer
+///   thread, no ordering guarantee between requests.
+///   Default for idempotent FCALL wrappers and read-only
+///   operations (registerService, geometric_discover,
+///   template_fragment, ping, etc.).
 ///
-/// - `Ordered`  — synchronous in-thread execution. The handler runs
-///                inline before the consumer reads the next message;
-///                ordering preserved across the batch. For commands
-///                with cross-key transactional semantics or commands
-///                whose effects subsequent reads must observe (site
-///                provisioning, deprovisioning, relay policy writes,
-///                topo_delete, batch when caller flags ordered).
+/// - `Ordered` — synchronous in-thread execution. The handler runs
+///   inline before the consumer reads the next message;
+///   ordering preserved across the batch. For commands
+///   with cross-key transactional semantics or commands
+///   whose effects subsequent reads must observe (site
+///   provisioning, deprovisioning, relay policy writes,
+///   topo_delete, batch when caller flags ordered).
 ///
 /// See `COMMAND_SCHEMA.md` § Lane Semantics for the full rationale +
 /// per-command assignment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub enum Lane {
     /// Async-spawned, unordered, high-throughput. Safe default.
+    #[default]
     Concurrent,
     /// Synchronous inline, ordering preserved. Use only when caller
     /// semantics demand it.
     Ordered,
-}
-
-impl Default for Lane {
-    fn default() -> Self {
-        // Concurrent is the safe default — most commands are idempotent
-        // FCALL wrappers or read-only and don't need ordering. Opt
-        // into Ordered explicitly in the handler registration.
-        Lane::Concurrent
-    }
 }
 
 /// Schema descriptor for a command, enabling runtime API discovery.

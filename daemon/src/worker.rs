@@ -359,6 +359,7 @@ impl LoadSamplerWorker {
     /// constellation key — a placement's load, the service's max over its placements,
     /// `idle` for a service the ring routed nothing to in a window, and the scale-out
     /// suggestion beside the point. Pure over its inputs so a live test can drive it.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_one_topology(
         conn: &mut redis::Connection,
         c: &crate::constellation::Constellation,

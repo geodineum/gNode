@@ -79,7 +79,7 @@ fn place(conn: &mut redis::Connection, id: &str, shape: &str, of: &str, on: &str
 }
 
 fn seed(conn: &mut redis::Connection) {
-    for n in ["aesir-solutions", "squad", "laptop"] {
+    for n in ["node-alpha", "node-beta", "laptop"] {
         register(conn, n, "1", "global", "{}", r#"{"node_role":"full_node","specialization":"general"}"#);
     }
     for c in ["ValKey", "gCore", "gNode"] {
@@ -104,7 +104,7 @@ fn registration_refuses_what_the_spec_says() {
     refused(&mut conn, "GNODE_TOPO_GET_ENTITIES", &["*"], "GNODE_TOPO_QUERY");
     seed(&mut conn);
     refused(&mut conn, "GNODE_TOPO_PLACE", &["p", "4.2", "gflow", "gCore", "production", "gflow", "1", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "not a node");
-    refused(&mut conn, "GNODE_TOPO_PLACE", &["p", "4.2", "gCore", "aesir-solutions", "production", "x", "1", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "places a service");
+    refused(&mut conn, "GNODE_TOPO_PLACE", &["p", "4.2", "gCore", "node-alpha", "production", "x", "1", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "places a service");
     let v: String = fcall(&mut conn, "GNODE_TOPO_VERIFY", &[]).unwrap();
     assert_eq!(v, "OK");
 }
@@ -115,9 +115,9 @@ fn edges_follow_the_potential() {
     let Some(mut conn) = connect() else { return };
     seed(&mut conn);
     let cases = [
-        ("nierto_com", "gCore", true), ("gCore", "aesir-solutions", true), ("gCore", "ValKey", true),
+        ("nierto_com", "gCore", true), ("gCore", "node-alpha", true), ("gCore", "ValKey", true),
         ("gCore", "nierto_com", false), ("geodine", "gflow", true), ("gflow", "geodine", false),
-        ("gflow", "gflow", false), ("ValKey", "gCore", false), ("nierto_com", "geodine", true), ("aesir-solutions", "gCore", false),
+        ("gflow", "gflow", false), ("ValKey", "gCore", false), ("nierto_com", "geodine", true), ("node-alpha", "gCore", false),
     ];
     let mut right = 0;
     for (f, t, want) in cases {
@@ -134,8 +134,8 @@ fn edges_follow_the_potential() {
 fn weighted_round_robin_with_standby_and_ring_exit() {
     let Some(mut conn) = connect() else { return };
     seed(&mut conn);
-    place(&mut conn, "gflow@aesir-solutions", "4.2", "gflow", "aesir-solutions", "gflow", "3");
-    place(&mut conn, "gflow@squad", "4.2", "gflow", "squad", "gflow", "3");
+    place(&mut conn, "gflow@node-alpha", "4.2", "gflow", "node-alpha", "gflow", "3");
+    place(&mut conn, "gflow@node-beta", "4.2", "gflow", "node-beta", "gflow", "3");
     place(&mut conn, "gflow@laptop", "4.2", "gflow", "laptop", "gflow", "0");
     register(&mut conn, "node-c", "1", "global", "{}", r#"{"node_role":"edge"}"#);
     place(&mut conn, "gflow@node-c", "4.2", "gflow", "node-c", "gflow", "1");
@@ -144,16 +144,16 @@ fn weighted_round_robin_with_standby_and_ring_exit() {
         let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
         *counts.entry(r[0].clone()).or_default() += 1;
     }
-    assert_eq!(counts["gflow@aesir-solutions"], 3000);
-    assert_eq!(counts["gflow@squad"], 3000);
+    assert_eq!(counts["gflow@node-alpha"], 3000);
+    assert_eq!(counts["gflow@node-beta"], 3000);
     assert_eq!(counts["gflow@node-c"], 1000);
     assert!(!counts.contains_key("gflow@laptop"), "standby takes nothing while the ring is served");
     let first: Vec<Vec<String>> = (0..7).map(|_| fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap()).collect();
-    assert_eq!(first.iter().filter(|r| r[0] == "gflow@aesir-solutions").count(), 3, "one smooth cycle: {first:?}");
+    assert_eq!(first.iter().filter(|r| r[0] == "gflow@node-alpha").count(), 3, "one smooth cycle: {first:?}");
     assert_ne!(first[0][0], first[1][0], "smooth, not a,a,a,b,b,b,c");
 
     // Health 0 on two placements and lifecycle draining on the third: the ring empties, the standby carries.
-    for p in ["gflow@aesir-solutions", "gflow@squad"] {
+    for p in ["gflow@node-alpha", "gflow@node-beta"] {
         let upd = format!(r#"{{"17":{{"pd":0.25,"pr":"{}","s":"{}"}}}}"#, 1i128 << 62, score(0.25));
         let _: String = fcall(&mut conn, "GNODE_TOPO_SET_DERIVED", &[p, &upd, "", "", "1", "", ""]).unwrap();
     }
@@ -164,10 +164,10 @@ fn weighted_round_robin_with_standby_and_ring_exit() {
         assert_eq!(r[0], "gflow@laptop"); assert_eq!(r[2], "standby");
     }
     let upd = format!(r#"{{"17":{{"pd":1.0,"pr":"{}","s":"{}"}}}}"#, 1i128 << 64, score(1.0));
-    let _: String = fcall(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@squad", &upd, "", "", "1", "", ""]).unwrap();
+    let _: String = fcall(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@node-beta", &upd, "", "", "1", "", ""]).unwrap();
     let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
-    assert_eq!(r[0], "gflow@squad", "standby released when a weighted placement is healthy again");
-    refused(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@squad", r#"{"3":{"pd":0.1,"pr":"1"}}"#, "", "", "1", "", ""], "not a derived axis");
+    assert_eq!(r[0], "gflow@node-beta", "standby released when a weighted placement is healthy again");
+    refused(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@node-beta", r#"{"3":{"pd":0.1,"pr":"1"}}"#, "", "", "1", "", ""], "not a derived axis");
     let v: String = fcall(&mut conn, "GNODE_TOPO_VERIFY", &[]).unwrap();
     assert_eq!(v, "OK");
     let r: String = fcall(&mut conn, "GNODE_TOPO_DEREGISTER", &["gflow"]).unwrap();
@@ -182,17 +182,17 @@ fn weighted_round_robin_with_standby_and_ring_exit() {
 fn in_flight_is_exact_and_reaps() {
     let Some(mut conn) = connect() else { return };
     seed(&mut conn);
-    place(&mut conn, "gflow@aesir-solutions", "4.2", "gflow", "aesir-solutions", "gflow", "1");
+    place(&mut conn, "gflow@node-alpha", "4.2", "gflow", "node-alpha", "gflow", "1");
     for i in 0..2000 {
-        let _: String = fcall(&mut conn, "GNODE_TOPO_DEPART", &["gflow@aesir-solutions", &format!("c{i}"), &i.to_string()]).unwrap();
+        let _: String = fcall(&mut conn, "GNODE_TOPO_DEPART", &["gflow@node-alpha", &format!("c{i}"), &i.to_string()]).unwrap();
         if i % 100 != 99 {
-            let n: i64 = fcall(&mut conn, "GNODE_TOPO_ARRIVE", &["gflow@aesir-solutions", &format!("c{i}")]).unwrap();
+            let n: i64 = fcall(&mut conn, "GNODE_TOPO_ARRIVE", &["gflow@node-alpha", &format!("c{i}")]).unwrap();
             assert_eq!(n, 1);
         }
     }
-    let n: i64 = fcall(&mut conn, "GNODE_TOPO_INFLIGHT", &["gflow@aesir-solutions", "2000", "30000"]).unwrap();
+    let n: i64 = fcall(&mut conn, "GNODE_TOPO_INFLIGHT", &["gflow@node-alpha", "2000", "30000"]).unwrap();
     assert_eq!(n, 20, "20 lost replies in flight");
-    let n: i64 = fcall(&mut conn, "GNODE_TOPO_INFLIGHT", &["gflow@aesir-solutions", "40000", "30000"]).unwrap();
+    let n: i64 = fcall(&mut conn, "GNODE_TOPO_INFLIGHT", &["gflow@node-alpha", "40000", "30000"]).unwrap();
     assert_eq!(n, 0, "reaped after the TTL");
 }
 
@@ -297,12 +297,12 @@ fn the_lease_holder_alone_writes_derived_axes_and_unknown_entities_are_refused()
     seed(&mut conn);
     let lease = "{geodineum}:gnode:cluster:writer";
     let upd = format!(r#"{{"16":{{"pd":0.4,"pr":"{}","s":"{}"}}}}"#, (0.4f64 * 2f64.powi(64)) as i128, score(0.4));
-    let _: String = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "squad"]).unwrap_or_else(|e| panic!("no lease: anyone writes ({e})"));
-    let _: () = redis::cmd("SET").arg(lease).arg("aesir-solutions").query(&mut conn).unwrap();
-    let r: redis::RedisResult<String> = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "squad"]);
+    let _: String = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "node-beta"]).unwrap_or_else(|e| panic!("no lease: anyone writes ({e})"));
+    let _: () = redis::cmd("SET").arg(lease).arg("node-alpha").query(&mut conn).unwrap();
+    let r: redis::RedisResult<String> = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "node-beta"]);
     assert!(r.unwrap_err().to_string().contains("does not hold it"), "the non-holder is refused (M3)");
-    let _: String = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "aesir-solutions"]).unwrap();
-    let r: redis::RedisResult<String> = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["nobody", &upd, "", "", "1", "", "aesir-solutions"]);
+    let _: String = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["gflow", &upd, "", "", "1", "", "node-alpha"]).unwrap();
+    let r: redis::RedisResult<String> = fcall2(&mut conn, "GNODE_TOPO_SET_DERIVED", lease, &["nobody", &upd, "", "", "1", "", "node-alpha"]);
     assert!(r.unwrap_err().to_string().contains("not found"), "an unknown entity is refused (M4)");
     let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_CAN_REACH", &["{gflow}", "gcore", "1"]).unwrap();
     assert_eq!(r[1], "undeclared", "a braced caller id is nobody (M11): the router derives the bare site");

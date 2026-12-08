@@ -605,9 +605,9 @@ mod tests {
     #[test]
     fn a_bootstrapped_baseline_publishes_nothing_and_four_times_it_reads_heavy() {
         let mut s = Sampler::new(SamplerConfig::default());
-        for i in 0..8 { s.observe(obs("gflow", "gflow@squad", "run", 1, 1_000 + i)); }
+        for i in 0..8 { s.observe(obs("gflow", "gflow@node-beta", "run", 1, 1_000 + i)); }
         assert!(s.tick(2_000).is_empty(), "the tick that learns the baseline measures nothing (M9b)");
-        for i in 0..8 { s.observe(obs("gflow", "gflow@squad", "run", 4, 100_000 + i)); }
+        for i in 0..8 { s.observe(obs("gflow", "gflow@node-beta", "run", 4, 100_000 + i)); }
         let w = s.tick(100_050);
         assert_eq!(w.len(), 1);
         assert_eq!(landmark(w[0].pd).1, "heavy", "I = 4 → ρ 0.75 → 0.80");
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn a_sustained_inflation_suggests_scale_out_after_three_ticks_and_a_dip_resets() {
         let mut s = Sampler::new(SamplerConfig { min_samples: 2, ..SamplerConfig::default() });
-        let site = "gflow"; let ent = "gflow@squad";
+        let site = "gflow"; let ent = "gflow@node-beta";
         // Baseline 1 ms, learned from the long window.
         for i in 0..8 { s.observe(obs(site, ent, "run", 1, 1_000 + i)); }
         let _ = s.tick(2_000);
@@ -867,7 +867,7 @@ mod tests {
         }
         let (when, band) = settled_at.expect("a provider that went quiet must be reported recovered");
         assert_eq!(band, "idle");
-        assert!(when >= 60_000 && when <= 135_000,
+        assert!((60_000..=135_000).contains(&when),
                 "recovery should take about a window plus a confirmation, took {}ms", when);
     }
 

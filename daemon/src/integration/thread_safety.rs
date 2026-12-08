@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(id1, id2);
         
         // Different threads should have different IDs
-        let thread_id = thread::spawn(|| get_thread_id()).join().unwrap();
+        let thread_id = thread::spawn(get_thread_id).join().unwrap();
         assert_ne!(id1, thread_id);
     }
     

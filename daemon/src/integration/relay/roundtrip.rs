@@ -111,6 +111,7 @@ pub fn reply_ok(fields: &HashMap<String, String>) -> bool {
 
 /// Record that a command left for its target. Best-effort: a relay that cannot
 /// be measured is still a relay.
+#[allow(clippy::too_many_arguments)]
 pub fn note_departure(
     conn: &mut Connection,
     topology_namespace: &str,

@@ -39,11 +39,11 @@ fn setup(url: &str) -> (redis::Connection, Constellation, TopologySchema) {
     let c = Constellation::new("geodineum");
     c.publish_schema(&mut conn, &s).unwrap();
     c.ensure(&mut conn).unwrap();
-    for n in ["aesir-solutions", "squad"] {
+    for n in ["node-alpha", "node-beta"] {
         c.register(&mut conn, &encode(&s, &Declared::new(n, "1", "global").word("node_role", "full_node")).unwrap()).unwrap();
     }
     c.register(&mut conn, &encode(&s, &Declared::new("gflow", "3.3", "production").words("protocol", &["gnode_stream"])).unwrap()).unwrap();
-    assert!(hold_lease(&mut conn, &c.lease_key(), "aesir-solutions"));
+    assert!(hold_lease(&mut conn, &c.lease_key(), "node-alpha"));
     (conn, c, s)
 }
 
@@ -60,7 +60,7 @@ fn open(conn: &mut redis::Connection) -> BTreeMap<String, String> {
     redis::cmd("HGETALL").arg(open_key("geodineum")).query(conn).unwrap()
 }
 
-/// A sampler under the live rule (θ 3, 3 ticks), fed the node `squad` at 1 ms then at `ms`.
+/// A sampler under the live rule (θ 3, 3 ticks), fed the node `node-beta` at 1 ms then at `ms`.
 struct Pressure {
     sampler: Sampler,
     t: u64,
@@ -87,7 +87,7 @@ impl Pressure {
 }
 
 fn obs(ms: u64, ts: u64) -> Observation {
-    Observation { tier: Tier::Node, site: "geodineum".into(), entity: "squad".into(), command: "ping".into(), elapsed_ms: ms, ok: true, ts_ms: ts }
+    Observation { tier: Tier::Node, site: "geodineum".into(), entity: "node-beta".into(), command: "ping".into(), elapsed_ms: ms, ok: true, ts_ms: ts }
 }
 
 #[test]
@@ -103,8 +103,8 @@ fn scale_out_is_one_start_and_one_clear_per_episode_and_nothing_without_the_libr
         p.tick(4);
     }
     let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-    assert_eq!(pressed.keys().collect::<Vec<_>>(), vec!["squad"]);
-    assert!(bus.evaluate(&mut conn, "geodineum", &pressed, 1_000, "aesir-solutions").is_empty());
+    assert_eq!(pressed.keys().collect::<Vec<_>>(), vec!["node-beta"]);
+    assert!(bus.evaluate(&mut conn, "geodineum", &pressed, 1_000, "node-alpha").is_empty());
     let exists: i64 = redis::cmd("EXISTS").arg(stream_key("geodineum")).arg(open_key("geodineum")).query(&mut conn).unwrap();
     assert_eq!(exists, 0, "no stream and no open record without the library");
 
@@ -115,29 +115,29 @@ fn scale_out_is_one_start_and_one_clear_per_episode_and_nothing_without_the_libr
     for k in 0..6u64 {
         p.tick(4);
         let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-        published += bus.evaluate(&mut conn, "geodineum", &pressed, 2_000 + 15 * k, "aesir-solutions").len();
+        published += bus.evaluate(&mut conn, "geodineum", &pressed, 2_000 + 15 * k, "node-alpha").len();
     }
     assert_eq!(published, 1, "six ticks under pressure, one signal");
     let e = entries(&mut conn);
     assert_eq!(e.len(), 1);
-    assert_eq!((e[0]["kind"].as_str(), e[0]["state"].as_str(), e[0]["subject"].as_str()), (Some("scale_out"), Some("start"), Some("squad")));
+    assert_eq!((e[0]["kind"].as_str(), e[0]["state"].as_str(), e[0]["subject"].as_str()), (Some("scale_out"), Some("start"), Some("node-beta")));
     assert_eq!(e[0]["since"], 2_000);
     assert_eq!(e[0]["detail"]["tier"], "node");
     assert!(e[0]["detail"]["inflation"].as_f64().unwrap() >= 3.0);
-    assert!(open(&mut conn).contains_key("scale_out|squad"));
+    assert!(open(&mut conn).contains_key("scale_out|node-beta"));
 
     // A restart (a new bus, the same open record) does not announce it again.
     let mut bus = SignalBus::new(Kind::ScaleOut);
     p.tick(4);
     let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-    assert!(bus.evaluate(&mut conn, "geodineum", &pressed, 2_200, "squad").is_empty());
+    assert!(bus.evaluate(&mut conn, "geodineum", &pressed, 2_200, "node-beta").is_empty());
 
     // Relief: the suggestion goes at the first quiet tick, the clear after three.
     let mut cleared_at = None;
     for k in 0..5u64 {
         p.tick(1);
         let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-        if !bus.evaluate(&mut conn, "geodineum", &pressed, 3_000 + 15 * k, "aesir-solutions").is_empty() {
+        if !bus.evaluate(&mut conn, "geodineum", &pressed, 3_000 + 15 * k, "node-alpha").is_empty() {
             assert!(cleared_at.is_none(), "cleared twice");
             cleared_at = Some(k);
         }
@@ -146,13 +146,13 @@ fn scale_out_is_one_start_and_one_clear_per_episode_and_nothing_without_the_libr
     let e = entries(&mut conn);
     assert_eq!(e.len(), 2);
     assert_eq!((e[1]["state"].as_str(), e[1]["since"].as_u64(), e[1]["at"].as_u64()), (Some("clear"), Some(2_000), Some(3_030)));
-    assert!(!open(&mut conn).contains_key("scale_out|squad"));
+    assert!(!open(&mut conn).contains_key("scale_out|node-beta"));
 
     // A second episode is a new start, not a dedup of the first.
     for k in 0..3u64 {
         p.tick(4);
         let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-        bus.evaluate(&mut conn, "geodineum", &pressed, 4_000 + 15 * k, "aesir-solutions");
+        bus.evaluate(&mut conn, "geodineum", &pressed, 4_000 + 15 * k, "node-alpha");
     }
     assert_eq!(entries(&mut conn).len(), 3);
     let published: i64 = redis::cmd("HGET").arg("{geodineum}:signals:global:metrics:published").arg("total").query(&mut conn).unwrap();
@@ -164,10 +164,10 @@ fn scale_out_is_one_start_and_one_clear_per_episode_and_nothing_without_the_libr
     for k in 0..4u64 {
         p.tick(1);
         let pressed = LoadSamplerWorker::scale_out_conditions(&mut conn, &c, p.sampler.suggestions());
-        gone += bus.evaluate(&mut conn, "geodineum", &pressed, 5_000 + 15 * k, "aesir-solutions").len();
+        gone += bus.evaluate(&mut conn, "geodineum", &pressed, 5_000 + 15 * k, "node-alpha").len();
     }
     assert_eq!(gone, 0);
-    assert!(open(&mut conn).contains_key("scale_out|squad"), "unpublished, so still open");
+    assert!(open(&mut conn).contains_key("scale_out|node-beta"), "unpublished, so still open");
 }
 
 #[test]
@@ -176,14 +176,14 @@ fn a_placement_whose_heartbeat_stops_is_sick_once_and_recovers_once() {
     let Some(url) = url() else { return };
     let (mut conn, c, s) = setup(&url);
     load_signals(&mut conn);
-    let p = Placement { of: "gflow".into(), on: "squad".into(), env: "production".into(), heartbeat: "gflow".into(), heartbeat_env: None, weight: 1 };
+    let p = Placement { of: "gflow".into(), on: "node-beta".into(), env: "production".into(), heartbeat: "gflow".into(), heartbeat_env: None, weight: 1 };
     c.place(&mut conn, &p, &encode(&s, &Declared::new(&p.id(), "4.2", "production")).unwrap()).unwrap();
-    let hb = c.heartbeat_key("production", "gflow", "squad");
+    let hb = c.heartbeat_key("production", "gflow", "node-beta");
     let mut bus = SignalBus::new(Kind::Sick);
     let pass = |conn: &mut redis::Connection, bus: &mut SignalBus, now: u64| -> Vec<String> {
-        c.derive_health(conn, now, 75, "aesir-solutions").unwrap();
+        c.derive_health(conn, now, 75, "node-alpha").unwrap();
         let placements = c.query(conn, "4", &Filters::default(), 0).unwrap();
-        bus.evaluate(conn, "geodineum", &sick_placements(&placements), now, "aesir-solutions")
+        bus.evaluate(conn, "geodineum", &sick_placements(&placements), now, "node-alpha")
     };
 
     let _: () = redis::cmd("SET").arg(&hb).arg(r#"{"ts":1000}"#).query(&mut conn).unwrap();
@@ -198,8 +198,8 @@ fn a_placement_whose_heartbeat_stops_is_sick_once_and_recovers_once() {
     assert_eq!(pass(&mut conn, &mut bus, 1_210).len(), 1, "two: recovered");
     let e = entries(&mut conn);
     assert_eq!(e.len(), 2);
-    assert_eq!((e[0]["kind"].as_str(), e[0]["state"].as_str(), e[0]["subject"].as_str()), (Some("sick"), Some("start"), Some("gflow@squad")));
-    assert_eq!((e[0]["detail"]["of"].as_str(), e[0]["detail"]["on"].as_str()), (Some("gflow"), Some("squad")));
+    assert_eq!((e[0]["kind"].as_str(), e[0]["state"].as_str(), e[0]["subject"].as_str()), (Some("sick"), Some("start"), Some("gflow@node-beta")));
+    assert_eq!((e[0]["detail"]["of"].as_str(), e[0]["detail"]["on"].as_str()), (Some("gflow"), Some("node-beta")));
     assert_eq!((e[1]["state"].as_str(), e[1]["since"].as_u64(), e[1]["at"].as_u64()), (Some("clear"), Some(1_115), Some(1_210)));
     assert!(open(&mut conn).is_empty());
     assert_eq!(c.verify(&mut conn).unwrap(), "OK");
@@ -221,8 +221,8 @@ fn a_joined_nodes_login_lists_and_publishes_but_may_not_load() {
     assert!(denied.is_err(), "the node tier may not load libraries");
     let mut bus = SignalBus::new(Kind::ScaleOut);
     let mut now = BTreeMap::new();
-    now.insert("squad".to_string(), serde_json::json!({ "inflation": 3.4 }));
-    assert_eq!(bus.evaluate(&mut node, "geodineum", &now, 9_000, "squad").len(), 1);
+    now.insert("node-beta".to_string(), serde_json::json!({ "inflation": 3.4 }));
+    assert_eq!(bus.evaluate(&mut node, "geodineum", &now, 9_000, "node-beta").len(), 1);
     assert_eq!(entries(&mut admin).len(), 1);
     let _: i64 = redis::cmd("ACL").arg("DELUSER").arg("signals_node_test").query(&mut admin).unwrap();
 
@@ -234,11 +234,11 @@ fn a_joined_nodes_login_lists_and_publishes_but_may_not_load() {
     let mut narrow = redis::Client::open(narrow_url).unwrap().get_connection().unwrap();
     let mut bus = SignalBus::new(Kind::Sick);
     let mut now = BTreeMap::new();
-    now.insert("gflow@squad".to_string(), serde_json::json!({}));
+    now.insert("gflow@node-beta".to_string(), serde_json::json!({}));
     for k in 0..4u64 {
-        assert!(bus.evaluate(&mut narrow, "geodineum", &now, 9_100 + 15 * k, "squad").is_empty());
+        assert!(bus.evaluate(&mut narrow, "geodineum", &now, 9_100 + 15 * k, "node-beta").is_empty());
     }
     assert_eq!(entries(&mut admin).len(), 1);
-    assert!(!open(&mut admin).contains_key("sick|gflow@squad"));
+    assert!(!open(&mut admin).contains_key("sick|gflow@node-beta"));
     let _: i64 = redis::cmd("ACL").arg("DELUSER").arg("signals_narrow_test").query(&mut admin).unwrap();
 }

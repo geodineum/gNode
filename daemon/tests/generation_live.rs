@@ -58,7 +58,7 @@ fn the_generation_moves_on_every_change_and_never_otherwise() {
     let _: redis::Value = redis::cmd("FCALL").arg("GNODE_TOPO_ROUTE").arg(1).arg(&tk).arg("svc").query(&mut conn).unwrap_or(redis::Value::Nil);
     moved(&mut conn, "reads and a route", false);
     // health: moves when a value moves, not at each tick
-    let hb = format!("{{geodineum}}:gnode:heartbeat:global:svc:n1");
+    let hb = "{geodineum}:gnode:heartbeat:global:svc:n1".to_string();
     let _ = hb;
     let _: redis::Value = redis::cmd("FCALL").arg("GNODE_TOPO_HEALTH_DERIVE").arg(1).arg(&tk).arg(1000).arg(5000).query(&mut conn).unwrap();
     let first = gen(&mut conn, &c);

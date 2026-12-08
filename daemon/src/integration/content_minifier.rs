@@ -143,28 +143,156 @@ pub fn minify_safe(content: &str, content_type: &str) -> (String, MinifyStats) {
     }
 }
 
-/// Minify HTML content using minify-html (AST-based, spec-compliant)
+/// Minify HTML content using a pure-Rust, zero-network, zero-`unsafe` state
+/// machine. Strips non-conditional HTML comments and collapses redundant
+/// inter-tag/text whitespace while preserving `<pre>`, `<code>`, `<textarea>`,
+/// `<script>`, and `<style>` blocks verbatim.
 fn minify_html(content: &str) -> Result<String, MinifyError> {
-    let cfg = minify_html::Cfg {
-        do_not_minify_doctype: false,
-        ensure_spec_compliant_unquoted_attribute_values: true,
-        keep_closing_tags: false,
-        keep_html_and_head_opening_tags: false,
-        keep_spaces_between_attributes: false,
-        keep_comments: false,
-        minify_css: true,
-        minify_css_level_1: true,
-        minify_css_level_2: true,
-        minify_css_level_3: true,
-        minify_js: true,
-        remove_bangs: true,
-        remove_processing_instructions: true,
-    };
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut quote: Option<u8> = None;
+    let mut preserve_tag: Option<&'static str> = None;
+    let mut pending_space = false;
 
-    let minified = minify_html::minify(content.as_bytes(), &cfg);
+    const PRESERVE_TAGS: [&str; 5] = ["pre", "code", "textarea", "script", "style"];
 
-    String::from_utf8(minified)
-        .map_err(|e| MinifyError::Html(format!("UTF-8 conversion failed: {}", e)))
+    while i < len {
+        // Inside raw/preformatted blocks, copy verbatim until matching closing tag.
+        if let Some(tag) = preserve_tag {
+            if bytes[i] == b'<' && i + 2 + tag.len() < len && bytes[i + 1] == b'/' {
+                let candidate = &content[i + 2..];
+                if candidate.len() > tag.len()
+                    && candidate[..tag.len()].eq_ignore_ascii_case(tag)
+                    && matches!(
+                        candidate.as_bytes()[tag.len()],
+                        b'>' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    preserve_tag = None;
+                }
+            }
+            if preserve_tag.is_some() {
+                let ch = content[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        }
+
+        // Strip standard HTML comments `<!-- ... -->` (preserve IE conditionals `<!--[if`).
+        if !in_tag
+            && content[i..].starts_with("<!--")
+            && !content[i..].starts_with("<!--[")
+        {
+            if let Some(end_rel) = content[i + 4..].find("-->") {
+                i += 4 + end_rel + 3;
+                continue;
+            }
+        }
+
+        if in_tag {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                let ch = content[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if b == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                if pending_space && !out.ends_with('=') && !out.ends_with('<') {
+                    out.push(' ');
+                }
+                pending_space = false;
+                quote = Some(b);
+                out.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                pending_space = true;
+                i += 1;
+                continue;
+            }
+            if b == b'>' {
+                pending_space = false;
+                in_tag = false;
+                out.push('>');
+                i += 1;
+                continue;
+            }
+            if pending_space && !out.ends_with('<') && !out.ends_with('=') && b != b'=' && b != b'/' {
+                out.push(' ');
+            }
+            pending_space = false;
+            let ch = content[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Outside tags
+        let b = bytes[i];
+        if b == b'<' {
+            // Drop inter-tag whitespace completely (`>   <` -> `><`); keep one
+            // space if preceding text ended with a non-tag character.
+            if pending_space && !out.is_empty() && !out.ends_with('>') {
+                out.push(' ');
+            }
+            pending_space = false;
+            in_tag = true;
+            // Detect opening of a whitespace-preserving tag.
+            let after = &content[i + 1..];
+            for &pt in &PRESERVE_TAGS {
+                if after.len() > pt.len()
+                    && after[..pt.len()].eq_ignore_ascii_case(pt)
+                    && matches!(
+                        after.as_bytes()[pt.len()],
+                        b'>' | b' ' | b'\t' | b'\r' | b'\n'
+                    )
+                {
+                    // Find closing `>` of this opening tag first; preserve body after it.
+                    if let Some(gt) = after.find('>') {
+                        let open_slice = &content[i..i + 1 + gt + 1];
+                        out.push_str(open_slice);
+                        i += 1 + gt + 1;
+                        in_tag = false;
+                        // Self-closing `<script .../>` doesn't enter preserve mode.
+                        if !open_slice.trim_end_matches('>').trim_end().ends_with('/') {
+                            preserve_tag = Some(pt);
+                        }
+                    }
+                    break;
+                }
+            }
+            if in_tag {
+                out.push('<');
+                i += 1;
+            }
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+
+        if pending_space && !out.is_empty() && !out.ends_with('>') {
+            out.push(' ');
+        }
+        pending_space = false;
+        let ch = content[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    Ok(out.trim().to_string())
 }
 
 /// Minify CSS content using lightningcss (AST-based, Rust-native)

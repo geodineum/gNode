@@ -69,7 +69,7 @@ pub fn register(
                 "updated": {"type": "boolean"}
             }
         }),
-        example: r#"{"cmd":"registerService","params":{"id":"gflow","shape":"daemon","axes":{"protocol":["gnode_stream"],"domain":["workflow"]},"on":"aesir-solutions","holds":["internal"]}}"#,
+        example: r#"{"cmd":"registerService","params":{"id":"gflow","shape":"daemon","axes":{"protocol":["gnode_stream"],"domain":["workflow"]},"on":"node-alpha","holds":["internal"]}}"#,
         async_capable: true,
         lane: Lane::Concurrent,
     });

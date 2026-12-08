@@ -1,5 +1,5 @@
 #!/bin/bash
-# on aesir, no sudo: the real daemon on a throwaway ValKey, one tenant against another through its own stream.
+# on node-alpha, no sudo: the real daemon on a throwaway ValKey, one tenant against another through its own stream.
 #   bash tests/tenant-guard/attack.sh <daemon binary>   (old binary: FAILs are the hole; this branch: ALL PASSED)
 BIN=${1:?daemon binary}; TREE=$(cd "$(dirname "$0")/../.." && pwd); PORT=${2:-6395}
 W=$(mktemp -d /dev/shm/gn.XXXX); chmod 0750 "$W"; umask 077

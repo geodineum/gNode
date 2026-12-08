@@ -81,10 +81,10 @@ async fn invalidate_shared_conn() {
 /// # Arguments
 ///
 /// * `client` - Shared redis::Client; spawned tasks use this to acquire
-///              MultiplexedConnections for response writes.
+///   MultiplexedConnections for response writes.
 /// * `worker_threads` - Size of the runtime's worker pool. 2-4 is
-///                      typically sufficient — Concurrent-lane handlers are
-///                      mostly I/O-bound FCALLs.
+///   typically sufficient — Concurrent-lane handlers are
+///   mostly I/O-bound FCALLs.
 ///
 /// # Returns
 ///

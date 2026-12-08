@@ -380,7 +380,7 @@ mod tests {
         // First attempt should allow fallback
         let result = handle_valkey_function_error(int_err.clone(), "test_function", 1);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), true); // Should use fallback
+        assert!(result.unwrap()); // Should use fallback
         
         // After multiple retries, should fail
         let result = handle_valkey_function_error(int_err, "test_function", 3);
@@ -394,7 +394,7 @@ mod tests {
         // First attempt should allow direct Redis commands
         let result = handle_script_execution_error(int_err, "test_script", 0);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), true); // Should use direct Redis commands
+        assert!(result.unwrap()); // Should use direct Redis commands
     }
     
     #[test]
@@ -404,7 +404,7 @@ mod tests {
         // First attempt should allow fallback
         let result = handle_path_resolution_error(int_err.clone(), "/some/path", 1);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), true); // Should use fallback path
+        assert!(result.unwrap()); // Should use fallback path
         
         // After multiple retries, should fail
         let result = handle_path_resolution_error(int_err, "/some/path", 2);

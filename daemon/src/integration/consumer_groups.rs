@@ -2306,8 +2306,8 @@ mod health_twin_tests {
 
     #[test]
     fn every_unified_stream_gets_its_own_sites_health_stream() {
-        let u: Vec<String> = ["{nierto_com}:gnode:unified:production", "{geodineum_store}:gnode:unified:production:aesir-solutions",
-                              "{gflow}:gnode:unified:production:squad"].iter().map(|s| s.to_string()).collect();
+        let u: Vec<String> = ["{nierto_com}:gnode:unified:production", "{geodineum_store}:gnode:unified:production:node-alpha",
+                              "{gflow}:gnode:unified:production:node-beta"].iter().map(|s| s.to_string()).collect();
         assert_eq!(health_twins(&u), vec!["{nierto_com}:gnode:health", "{geodineum_store}:gnode:health", "{gflow}:gnode:health"]);
     }
 }

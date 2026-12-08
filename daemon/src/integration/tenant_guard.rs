@@ -15,6 +15,7 @@ const REGISTER: [&str; 1] = ["register_service"];
 const DEREGISTER: [&str; 1] = ["deregister_service"];
 const EDGE_WRITE: [&str; 2] = ["topology_edge_add", "topology_edge_remove"];
 const CHANNEL_OPERATOR: [&str; 6] = ["channel_open", "direct_provision", "channel_info", "channel_list", "direct_info", "direct_list"];
+const OPERATOR_ORCHESTRATION: [&str; 3] = ["constellation_status", "topology_checkpoint", "topology_what_if"];
 const STREAM_READ: [&str; 4] = ["stream_info", "stream_group_info", "stream_consumer_info", "stream_pending"];
 const DISCOVER_ENDPOINTS: [&str; 2] = ["discover_with_endpoints", "service_endpoints"];
 
@@ -69,6 +70,8 @@ pub fn refusal(tenant: &str, command: &str, p: &Value) -> Option<String> {
         }
     } else if CHANNEL_OPERATOR.contains(&c) {
         return Some(format!("{} may not open or list channels: channels are provisioned by the operator", tenant));
+    } else if OPERATOR_ORCHESTRATION.contains(&c) {
+        return Some(format!("{} may not run {}: estate orchestration belongs to the operator", tenant, command));
     } else if STREAM_READ.contains(&c) {
         let stream = text(p, "stream");
         if crate::config::site_of_stream_key(stream) != Some(tenant) {
@@ -126,25 +129,25 @@ const TEMPLATE_COMMANDS: [&str; 5] = [
 ];
 
 fn owned_template_name(tenant: &str, id: &str) -> String {
-    format!("{}__{}", tenant, id)
+    format!("{}{}{}", tenant, crate::integration::template_renderer::TEMPLATE_KEY_SEP, id)
 }
 
 /// Scope every tenant's template IDs and literal `include`/`extends`/`import`
-/// targets with `{tenant}__` at the daemon guard boundary.
+/// targets with `{tenant}|` at the daemon guard boundary.
 ///
 /// This guarantees cross-tenant template isolation even when a signed CMS
 /// extension calls the legacy un-scoped `register_template`/`render_template`
 /// wrappers (audit #1), while also refusing non-literal include forms and
-/// double-underscore namespace spoofing.
+/// namespace separator spoofing (`|` and legacy `__`).
 fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
     if !TEMPLATE_COMMANDS.contains(&canonical(&command.command).as_str()) {
         return None;
     }
     let p = command.parameters.as_object_mut()?;
     if let Some(id) = p.get("template_id").and_then(Value::as_str).map(str::to_string) {
-        if id.contains("__") {
+        if id.contains('|') || id.contains("__") {
             return Some(format!(
-                "{} may not use '__' in template_id {:?}",
+                "{} may not use '|' or '__' in template_id {:?}",
                 tenant, id
             ));
         }
@@ -187,8 +190,8 @@ mod tests {
         for shape in ["daemon", "service", "3.3"] {
             assert!(refused("register_service", json!({"id": "site_a", "shape": shape})), "a tenant as a provider receives others' relayed work");
         }
-        assert!(refused("register_service", json!({"id": "site_a", "shape": "site", "on": "aesir"})));
-        for extra in [json!({"holds": ["x"]}), json!({"peers": ["x"]}), json!({"constellation": "coursematch"})] {
+        assert!(refused("register_service", json!({"id": "site_a", "shape": "site", "on": "node-alpha"})));
+        for extra in [json!({"holds": ["x"]}), json!({"peers": ["x"]}), json!({"constellation": "acme"})] {
             let mut p = json!({"id": "site_a"});
             p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             assert!(refused("register_service", p));
@@ -201,7 +204,7 @@ mod tests {
         assert!(!refused("deregister_service", json!({"id": "site_a"})));
         for alias in ["deregister_service", "deregisterService", "DEREGISTER_SERVICE"] {
             assert!(refused(alias, json!({"service_id": "site_b"})));
-            assert!(refused(alias, json!({"id": "aesir-solutions"})));
+            assert!(refused(alias, json!({"id": "node-alpha"})));
         }
         assert!(refused("deregister_service", json!({})));
     }
@@ -268,7 +271,8 @@ mod tests {
         let hostile = json!({"id": "site_b", "service_id": "site_b", "from": "site_b", "name": "deps", "confirm": "CONFIRM",
             "stream": "{site_b}:gnode:unified:production", "endpoint_registry": "{site_b}:gnode:endpoints"});
         let guarded = |c: &str| REGISTER.contains(&c) || DEREGISTER.contains(&c) || EDGE_WRITE.contains(&c)
-            || CHANNEL_OPERATOR.contains(&c) || STREAM_READ.contains(&c) || DISCOVER_ENDPOINTS.contains(&c)
+            || CHANNEL_OPERATOR.contains(&c) || OPERATOR_ORCHESTRATION.contains(&c)
+            || STREAM_READ.contains(&c) || DISCOVER_ENDPOINTS.contains(&c)
             || c == "register_format" || c == "rf" || c.starts_with("topo_") || c.starts_with("registry_") || c.starts_with("cross_");
         for t in &tokens {
             if guarded(&canonical(t)) {
@@ -293,16 +297,18 @@ mod tests {
             site_id: "spoofed".into(), node_id: "n".into(), timestamp: 0.0 };
         assert!(apply("{site_a}:gnode:unified:production", &mut c).is_none());
         assert_eq!(c.site_id, "site_a");
-        assert_eq!(c.parameters["template_id"], "site_a__home");
-        assert_eq!(c.parameters["content"], r#"{% include "site_a__head" %}{%- extends 'site_a__base' %}{{ x }}"#);
+        assert_eq!(c.parameters["template_id"], "site_a|home");
+        assert_eq!(c.parameters["content"], r#"{% include "site_a|head" %}{%- extends 'site_a|base' %}{{ x }}"#);
         let mut r = Command { command: "render_template".into(), parameters: json!({"template_id": "home"}), ..c.clone() };
         assert!(apply("{site_b}:gnode:unified:production", &mut r).is_none());
         assert_eq!(r.site_id, "site_b");
-        assert_eq!(r.parameters["template_id"], "site_b__home");
-        // Cross-tenant namespace spoofing via `__` is refused outright.
-        let mut spoof = Command { command: "render_template".into(), parameters: json!({"template_id": "site_a__home"}), ..c.clone() };
-        assert!(apply("{site_b}:gnode:unified:production", &mut spoof).is_some());
-        for evil in [r#"{% include ["site_b__home"] %}"#, "{%- include [ 'x' ] %}", "{%include x%}", "{% extends [\"x\"] %}"] {
+        assert_eq!(r.parameters["template_id"], "site_b|home");
+        // Cross-tenant namespace spoofing via `|` or legacy `__` is refused outright.
+        for bad_id in ["site_a|home", "site_a__home"] {
+            let mut spoof = Command { command: "render_template".into(), parameters: json!({"template_id": bad_id}), ..c.clone() };
+            assert!(apply("{site_b}:gnode:unified:production", &mut spoof).is_some(), "{bad_id}");
+        }
+        for evil in [r#"{% include ["site_b|home"] %}"#, "{%- include [ 'x' ] %}", "{%include x%}", "{% extends [\"x\"] %}"] {
             let mut e = Command { command: "template_fragment".into(), parameters: json!({"template_id": "t", "content": evil}), ..c.clone() };
             assert!(apply("{site_a}:gnode:unified:production", &mut e).is_some(), "{evil}");
         }

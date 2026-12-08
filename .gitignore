@@ -3,12 +3,15 @@
 .*
 !.gitignore
 !.gitattributes
+!.github/
+.github/*
+!.github/workflows/
+!.github/workflows/**
 
 *.rdb
 # Rust
 /daemon/target/
 **/*.rs.bk
-Cargo.lock
 /run/
 # Legacy test artifacts (PHP tests, benchmarks, etc.)
 /tests/*.php

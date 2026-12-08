@@ -152,19 +152,19 @@ mod tests {
     #[test]
     fn key_matches_the_contract_literally() {
         assert_eq!(
-            heartbeat_key("geodineum", "production", "gnode-daemon", "aesir"),
-            "{geodineum}:gnode:heartbeat:production:gnode-daemon:aesir"
+            heartbeat_key("geodineum", "production", "gnode-daemon", "node-alpha"),
+            "{geodineum}:gnode:heartbeat:production:gnode-daemon:node-alpha"
         );
     }
 
     #[test]
     fn the_daemon_beats_once_per_served_constellation() {
-        let served = [crate::constellation::Constellation::new("geodineum"), crate::constellation::Constellation::new("coursematch")];
+        let served = [crate::constellation::Constellation::new("geodineum"), crate::constellation::Constellation::new("acme")];
         assert_eq!(
-            daemon_heartbeat_keys(&served, "production", "aesir-solutions"),
+            daemon_heartbeat_keys(&served, "production", "node-alpha"),
             vec![
-                "{geodineum}:gnode:heartbeat:production:gnode-daemon:aesir-solutions",
-                "{coursematch}:gnode:heartbeat:production:gnode-daemon:aesir-solutions",
+                "{geodineum}:gnode:heartbeat:production:gnode-daemon:node-alpha",
+                "{acme}:gnode:heartbeat:production:gnode-daemon:node-alpha",
             ]
         );
     }
@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn node_value_carries_resources_beside_the_base_fields() {
         let v: serde_json::Value =
-            serde_json::from_str(&node_heartbeat_value("gnode-daemon", "aesir", 9, 1)).unwrap();
+            serde_json::from_str(&node_heartbeat_value("gnode-daemon", "node-alpha", 9, 1)).unwrap();
         assert_eq!(v["comp"], "gnode-daemon");
         assert_eq!(v["ts"], 9);
         assert!(v["mem_total_mb"].as_u64().unwrap_or(0) > 0);
@@ -192,11 +192,11 @@ mod tests {
     #[test]
     fn value_is_self_describing_json() {
         let v: serde_json::Value =
-            serde_json::from_str(&heartbeat_value("comms", "aesir", 123, 42)).unwrap();
+            serde_json::from_str(&heartbeat_value("comms", "node-alpha", 123, 42)).unwrap();
         assert_eq!(v["ts"], 123);
         assert_eq!(v["pid"], 42);
         assert_eq!(v["comp"], "comms");
-        assert_eq!(v["node"], "aesir");
+        assert_eq!(v["node"], "node-alpha");
     }
 
     #[test]

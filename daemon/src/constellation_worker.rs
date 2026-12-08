@@ -22,7 +22,7 @@ pub struct Heartbeat {
     pub node: String,
 }
 
-/// `{geodineum}:gnode:heartbeat:production:gflow:aesir-solutions` → Heartbeat. A key
+/// `{geodineum}:gnode:heartbeat:production:gflow:node-alpha` → Heartbeat. A key
 /// without a node segment (the pre-contract COMMS writer) parses to `None`.
 pub fn parse_heartbeat_key(key: &str) -> Option<Heartbeat> {
     let rest = key.split_once("}:gnode:heartbeat:")?.1;
@@ -131,8 +131,10 @@ impl ConstellationWorker {
     /// Placements from heartbeats: a heartbeat `<component>:<node>` proves a component
     /// (4.1) or a daemon-service (4.2) runs on that node. Only the lease holder writes.
     pub fn pass(&mut self, conn: &mut redis::Connection, c: &Constellation) -> crate::Result<PassReport> {
-        let mut report = PassReport::default();
-        report.leased = hold_lease(conn, &c.lease_key(), &self.facts.node_id);
+        let mut report = PassReport {
+            leased: hold_lease(conn, &c.lease_key(), &self.facts.node_id),
+            ..PassReport::default()
+        };
         if !report.leased {
             return Ok(report);
         }
@@ -261,10 +263,10 @@ mod tests {
 
     #[test]
     fn heartbeat_keys_parse_and_the_node_segment_is_required() {
-        let hb = parse_heartbeat_key("{geodineum}:gnode:heartbeat:production:gflow:aesir-solutions").unwrap();
-        assert_eq!(hb, Heartbeat { env: "production".into(), component: "gflow".into(), node: "aesir-solutions".into() });
-        let hb = parse_heartbeat_key("{geodineum}:gnode:heartbeat:all:gnode-daemon:squad").unwrap();
-        assert_eq!((hb.env.as_str(), hb.component.as_str(), hb.node.as_str()), ("all", "gnode-daemon", "squad"));
+        let hb = parse_heartbeat_key("{geodineum}:gnode:heartbeat:production:gflow:node-alpha").unwrap();
+        assert_eq!(hb, Heartbeat { env: "production".into(), component: "gflow".into(), node: "node-alpha".into() });
+        let hb = parse_heartbeat_key("{geodineum}:gnode:heartbeat:all:gnode-daemon:node-beta").unwrap();
+        assert_eq!((hb.env.as_str(), hb.component.as_str(), hb.node.as_str()), ("all", "gnode-daemon", "node-beta"));
         assert!(parse_heartbeat_key("{geodineum}:gnode:heartbeat:production:comms").is_none(), "COMMS writes no node segment today");
         assert!(parse_heartbeat_key("{geodineum}:gnode:constellation:entities").is_none());
         assert_eq!(env_word("all"), "global");
@@ -287,14 +289,14 @@ mod tests {
     fn a_placement_is_sick_when_its_health_reads_dead_and_only_then() {
         let pd = |h: f64| { let mut v = vec![0.0; 24]; v[17] = h; v };
         let placements = vec![
-            serde_json::json!({ "id": "gflow@squad", "of": "gflow", "on": "squad", "hb": "gflow", "pd": pd(0.25) }),
-            serde_json::json!({ "id": "gflow@aesir-solutions", "of": "gflow", "on": "aesir-solutions", "hb": "gflow", "pd": pd(1.0) }),
-            serde_json::json!({ "id": "gBak@squad", "of": "gBak", "on": "squad", "pd": pd(0.0) }),
+            serde_json::json!({ "id": "gflow@node-beta", "of": "gflow", "on": "node-beta", "hb": "gflow", "pd": pd(0.25) }),
+            serde_json::json!({ "id": "gflow@node-alpha", "of": "gflow", "on": "node-alpha", "hb": "gflow", "pd": pd(1.0) }),
+            serde_json::json!({ "id": "gBak@node-beta", "of": "gBak", "on": "node-beta", "pd": pd(0.0) }),
         ];
         let sick = sick_placements(&placements);
-        assert_eq!(sick.keys().collect::<Vec<_>>(), vec!["gflow@squad"], "unknown (0) names no heartbeat and is not sickness");
-        assert_eq!(sick["gflow@squad"]["on"], "squad");
-        assert_eq!(sick["gflow@squad"]["health"], "dead");
+        assert_eq!(sick.keys().collect::<Vec<_>>(), vec!["gflow@node-beta"], "unknown (0) names no heartbeat and is not sickness");
+        assert_eq!(sick["gflow@node-beta"]["on"], "node-beta");
+        assert_eq!(sick["gflow@node-beta"]["health"], "dead");
     }
 
     #[test]

@@ -344,15 +344,15 @@ impl ExtensionManager {
                 .and_then(|n| n.to_str())
                 .map(String::from)
                 .unwrap_or_else(|| stripped.to_ascii_lowercase());
-            if !paths.contains_key(&repo_name) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = paths.entry(repo_name) {
                 if signed_only {
                     if let Err(e) = Self::verify_extension_signature(&path) {
                         warn!("{}='{}' rejected (signed-only mode): {}", key, value, e);
                         continue;
                     }
                 }
-                debug!("Extension '{}' from {}: {}", repo_name, key, path.display());
-                paths.insert(repo_name, path);
+                debug!("Extension '{}' from {}: {}", slot.key(), key, path.display());
+                slot.insert(path);
             }
         }
 

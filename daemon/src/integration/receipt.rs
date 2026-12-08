@@ -95,6 +95,7 @@ pub struct Receipt {
 impl Receipt {
     /// Minimal receipt for a command response. Optional fields default to None;
     /// producers with lineage/timing/model fill them in afterward.
+    #[allow(clippy::too_many_arguments)]
     pub fn for_response(
         correlation_id: impl Into<String>,
         command: impl Into<String>,
@@ -401,7 +402,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Decode lowercase/uppercase hex; None on any non-hex or odd length.
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 { return None; }
+    if !s.len().is_multiple_of(2) { return None; }
     (0..s.len()).step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()

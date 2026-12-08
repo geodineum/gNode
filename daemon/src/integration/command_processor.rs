@@ -861,6 +861,17 @@ pub fn parse_resp3_stream_response(resp3_str: &str) -> serde_json::Result<HashMa
     Ok(result)
 }
 
+/// Publish one observation of this node's own command handling.
+///
+/// Best-effort and bounded: a capped stream, one XADD, and a failure is not the
+/// command's problem. The wire format lives in the sampler, which the concurrent
+/// lane publishes through too.
+fn publish_node_observation(conn: &mut Connection, command: &str, elapsed_ms: u64, ok: bool) {
+    if let Some(cmd) = crate::integration::sampler::node_observation_cmd(command, elapsed_ms, ok) {
+        let _: Result<String, redis::RedisError> = cmd.query(conn);
+    }
+}
+
 /// Process a batch of commands (PREFERRED METHOD)
 ///
 /// This function is the PREFERRED and RECOMMENDED way to process commands in the gNode system.
@@ -899,17 +910,6 @@ pub fn parse_resp3_stream_response(resp3_str: &str) -> serde_json::Result<HashMa
 /// - Metric: command_batch_processing_time_ms - Time taken to process the batch
 /// - Metric: command_batch_success_count - Number of successfully processed commands
 #[allow(clippy::too_many_arguments)]
-/// Publish one observation of this node's own command handling.
-///
-/// Best-effort and bounded: a capped stream, one XADD, and a failure is not the
-/// command's problem. The wire format lives in the sampler, which the concurrent
-/// lane publishes through too.
-fn publish_node_observation(conn: &mut Connection, command: &str, elapsed_ms: u64, ok: bool) {
-    if let Some(cmd) = crate::integration::sampler::node_observation_cmd(command, elapsed_ms, ok) {
-        let _: Result<String, redis::RedisError> = cmd.query(conn);
-    }
-}
-
 pub fn process_command_batch(
     conn: &mut Connection,
     stream_key: &str,
@@ -1323,7 +1323,7 @@ pub fn process_command_batch(
     //
     // They were kept deliberately, emit-then-remove per the receipt contract §6:
     // prove the receipt flows, THEN drop what it replaces. That proof is now in
-    // — the receipt layer verified on aesir AND squad, 208 receipts examined per
+    // — the receipt layer verified on node-alpha AND node-beta, 208 receipts examined per
     // node, zero unsigned, zero invalid — so the local half goes here.
     //
     // The RELAY half stays. When a command carries `_rr`, the XADD to

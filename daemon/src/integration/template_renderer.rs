@@ -35,27 +35,43 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use tera::{Context, Tera};
+use std::time::{Duration, Instant};
+use tera::Tera;
 
 /// Maximum template render time (P4AF001 fix)
 const RENDER_TIMEOUT_SECS: u64 = 5;
 /// Maximum ad-hoc `render_string` execution time (audit #6: prevents tenant DoS)
 const RENDER_STRING_TIMEOUT_MS: u64 = 500;
-/// Maximum template source size accepted by `render_string` (256 KiB)
+/// Maximum template source size accepted by `render_string` / registration (256 KiB)
 const MAX_RENDER_STRING_TEMPLATE_BYTES: usize = 256 * 1024;
-/// Maximum serialized variables size accepted by `render_string` (1 MiB)
+/// Maximum serialized variables size accepted by template renders (1 MiB)
 const MAX_RENDER_STRING_VARS_BYTES: usize = 1024 * 1024;
-/// Maximum rendered HTML output size accepted from `render_string` (4 MiB)
+/// Maximum rendered HTML output size accepted from any template render (4 MiB)
 const MAX_RENDER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum aggregate template closure size sent to a render worker (2 MiB)
+const MAX_TEMPLATE_CLOSURE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum steps permitted in Tera's `range()` helper per call
 const MAX_RANGE_STEPS: i64 = 10_000;
-/// Maximum nested `{% for %}` loop depth permitted in ad-hoc `render_string`
+/// Maximum nested `{% for %}` loop depth permitted in tenant templates
 const MAX_AD_HOC_FOR_DEPTH: usize = 2;
-/// Maximum concurrent in-flight `render_string` worker threads
+/// Maximum concurrent in-flight isolated render worker processes
 const MAX_CONCURRENT_AD_HOC_RENDERS: usize = 8;
+/// Separator between `site_id` and template ID in internal Tera/dependency keys.
+/// Because `|` is forbidden in `site_id`, `{site}|{bare}` is mathematically
+/// injective even when `site_id` ends with `_` (e.g. `"foo_|bar"` vs `"foo|_bar"`).
+pub const TEMPLATE_KEY_SEP: &str = "|";
+/// Kernel resource ceilings enforced via `prlimit` on each `gnode-render-worker`.
+const WORKER_RLIMIT_AS: &str = "67108864"; // 64 MiB virtual address space
+const WORKER_RLIMIT_STACK: &str = "2097152"; // 2 MiB stack
+const WORKER_RLIMIT_CPU: &str = "2"; // 2 seconds CPU time
+const WORKER_RLIMIT_NOFILE: &str = "16"; // 16 file descriptors
+const WORKER_RLIMIT_CORE: &str = "0"; // disable core dumps on intentional abort
+const WORKER_STDERR_CAP: u64 = 8192;
 
 lazy_static! {
     static ref AD_HOC_RENDER_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -216,7 +232,123 @@ fn max_for_loop_depth(template: &str) -> usize {
     max_depth
 }
 
-// Thread-safe singleton Tera engine instance
+/// Detect direct or mutual recursive Tera macro definitions (`{% macro a() %}{{ self::a() }}{% endmacro %}`).
+///
+/// Serves as fast static defense-in-depth in front of the OS-process isolated
+/// `gnode-render-worker` (`RLIMIT_STACK=2 MiB`).
+fn has_recursive_macro(template: &str) -> bool {
+    lazy_static! {
+        static ref MACRO_TAG: Regex = Regex::new(
+            r"\{%[-+]?\s*(?:(macro)\s+([A-Za-z_][A-Za-z0-9_]*)\b|(endmacro)\b)"
+        )
+        .unwrap();
+        static ref MACRO_CALL: Regex = Regex::new(r"::\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
+    }
+
+    let mut macro_spans: Vec<(String, usize, usize)> = Vec::new();
+    let mut current: Option<(String, usize)> = None;
+
+    for cap in MACRO_TAG.captures_iter(template) {
+        let m = cap.get(0).unwrap();
+        if cap.get(1).is_some() {
+            let name = cap[2].to_string();
+            current = Some((name, m.end()));
+        } else if cap.get(3).is_some() {
+            if let Some((name, body_start)) = current.take() {
+                macro_spans.push((name, body_start, m.start()));
+            }
+        }
+    }
+    if let Some((name, body_start)) = current.take() {
+        macro_spans.push((name, body_start, template.len()));
+    }
+
+    if macro_spans.is_empty() {
+        return false;
+    }
+
+    let mut edges: HashMap<&str, Vec<String>> = HashMap::new();
+    for (name, start, end) in &macro_spans {
+        let body = &template[*start..*end];
+        let callees: Vec<String> = MACRO_CALL
+            .captures_iter(body)
+            .map(|c| c[1].to_string())
+            .collect();
+        edges.entry(name.as_str()).or_default().extend(callees);
+    }
+
+    // Standard 3-color DFS cycle detection across defined macros.
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    fn dfs<'a>(
+        node: &'a str,
+        edges: &HashMap<&'a str, Vec<String>>,
+        state: &mut HashMap<&'a str, u8>,
+    ) -> bool {
+        state.insert(node, 1);
+        if let Some(callees) = edges.get(node) {
+            for callee in callees {
+                if let Some((&target, _)) = edges.get_key_value(callee.as_str()) {
+                    match state.get(target).copied().unwrap_or(0) {
+                        1 => return true,
+                        0 => {
+                            if dfs(target, edges, state) {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        state.insert(node, 2);
+        false
+    }
+
+    for &name in edges.keys() {
+        if state.get(name).copied().unwrap_or(0) == 0 && dfs(name, &edges, &mut state) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apply uniform static DoS guards to both registered and ad-hoc templates.
+fn validate_template_safety(content: &str) -> Result<(), TemplateError> {
+    if content.len() > MAX_RENDER_STRING_TEMPLATE_BYTES {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "template size {} exceeds {} byte limit",
+            content.len(),
+            MAX_RENDER_STRING_TEMPLATE_BYTES
+        )));
+    }
+    let for_depth = max_for_loop_depth(content);
+    if for_depth > MAX_AD_HOC_FOR_DEPTH {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "template nested loop depth {} exceeds limit {}",
+            for_depth, MAX_AD_HOC_FOR_DEPTH
+        )));
+    }
+    if has_recursive_macro(content) {
+        return Err(TemplateError::ExecutionLimit(
+            "recursive Tera macro definition is not permitted".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce the serialized variables payload cap uniformly across all render paths.
+fn validate_variables_size(variables: &Value) -> Result<(), TemplateError> {
+    let vars_len = serde_json::to_string(variables).map(|s| s.len()).unwrap_or(0);
+    if vars_len > MAX_RENDER_STRING_VARS_BYTES {
+        return Err(TemplateError::ExecutionLimit(format!(
+            "template variables size {} exceeds {} byte limit",
+            vars_len, MAX_RENDER_STRING_VARS_BYTES
+        )));
+    }
+    Ok(())
+}
+
+// Thread-safe singleton Tera engine instance (used for compile-time syntax validation)
 lazy_static! {
     static ref TERA_ENGINE: Arc<RwLock<Tera>> = {
         let mut tera = Tera::default();
@@ -226,14 +358,256 @@ lazy_static! {
     };
 }
 
-// Daemon-local template include-graph: `template_id -> [included template_ids]`.
-// Drives circular-include detection at registration and transitive cache
-// invalidation. This is LOCAL cache-management state, NOT authoritative service
-// topology — it was previously piggy-backed on the in-memory GeometricTopology,
-// and now lives here so template rendering carries no dependency on that struct
-// (which the stateless-registration migration retires).
+// Daemon-local template include-graph: `template_id -> [included/extended/imported template_ids]`.
+// Drives circular-include detection at registration, transitive cache invalidation,
+// and per-tenant closure extraction for isolated OS-process rendering.
 lazy_static! {
     static ref TEMPLATE_DEPS: RwLock<HashMap<String, Vec<String>>> = RwLock::new(HashMap::new());
+    static ref TEMPLATE_SOURCES: RwLock<HashMap<String, String>> = RwLock::new(HashMap::new());
+}
+
+/// Locate the `gnode-render-worker` binary without ever falling back to in-process execution.
+fn find_render_worker_binary() -> Result<PathBuf, TemplateError> {
+    if let Some(p) = std::env::var_os("GNODE_RENDER_WORKER_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Ok(pb);
+        }
+    }
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_gnode-render-worker") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Ok(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("gnode-render-worker");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+            // During `cargo test`, test binaries live in `target/<profile>/deps/`,
+            // while binaries live in `target/<profile>/`.
+            if let Some(parent) = dir.parent() {
+                let up = parent.join("gnode-render-worker");
+                if up.is_file() {
+                    return Ok(up);
+                }
+            }
+        }
+    }
+    Err(TemplateError::ExecutionLimit(
+        "gnode-render-worker binary not found (build --bin gnode-render-worker or set GNODE_RENDER_WORKER_BIN)"
+            .to_string(),
+    ))
+}
+
+/// Execute a Tera render inside an isolated short-lived `gnode-render-worker`
+/// OS process bounded by kernel `prlimit` ceilings (`RLIMIT_AS`, `RLIMIT_STACK`,
+/// `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_CORE=0`), `env_clear()`, and a hard
+/// `SIGKILL` wall-clock timeout.
+fn run_isolated_render(
+    templates: HashMap<String, String>,
+    template_id: &str,
+    variables: &Value,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> IntegrationResult<String> {
+    let payload = serde_json::json!({
+        "templates": templates,
+        "template_id": template_id,
+        "variables": variables,
+        "max_output_bytes": max_output_bytes,
+    });
+    let payload_bytes = serde_json::to_vec(&payload).map_err(|e| {
+        IntegrationError::new(
+            IntegrationErrorKind::ScriptExecution,
+            format!("Failed to serialize render worker request: {}", e),
+        )
+    })?;
+    let worker_bin = find_render_worker_binary().map_err(IntegrationError::from)?;
+    let deadline = Instant::now() + timeout;
+
+    let execute = move || -> IntegrationResult<String> {
+        let _slot = AdHocRenderSlot::acquire(deadline).map_err(IntegrationError::from)?;
+
+        let mut cmd = if std::path::Path::new("/usr/bin/prlimit").is_file() {
+            let mut c = ProcessCommand::new("/usr/bin/prlimit");
+            c.args([
+                &format!("--as={}", WORKER_RLIMIT_AS),
+                &format!("--stack={}", WORKER_RLIMIT_STACK),
+                &format!("--cpu={}", WORKER_RLIMIT_CPU),
+                &format!("--nofile={}", WORKER_RLIMIT_NOFILE),
+                &format!("--core={}", WORKER_RLIMIT_CORE),
+                "--",
+            ]);
+            c.arg(&worker_bin);
+            c
+        } else {
+            ProcessCommand::new(&worker_bin)
+        };
+
+        cmd.env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            TemplateError::ExecutionLimit(format!("failed to spawn render worker: {}", e))
+        })?;
+
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let writer = thread::spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(&payload_bytes);
+                let _ = s.flush();
+            }
+        });
+
+        let out_cap = (max_output_bytes as u64).saturating_add(1);
+        let stdout_reader = thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(s) = stdout {
+                let _ = s.take(out_cap).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let stderr_reader = thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(s) = stderr {
+                let _ = s.take(WORKER_STDERR_CAP).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let _ = writer.join();
+        let out_bytes = stdout_reader.join().unwrap_or_default();
+        let err_bytes = stderr_reader.join().unwrap_or_default();
+
+        if timed_out {
+            return Err(TemplateError::ExecutionLimit(format!(
+                "template render exceeded {}ms execution budget (worker terminated)",
+                timeout.as_millis()
+            ))
+            .into());
+        }
+
+        match status {
+            Some(st) if st.success() => {
+                if out_bytes.len() > max_output_bytes {
+                    return Err(TemplateError::ExecutionLimit(format!(
+                        "template output size {} exceeds {} byte limit",
+                        out_bytes.len(),
+                        max_output_bytes
+                    ))
+                    .into());
+                }
+                String::from_utf8(out_bytes).map_err(|e| {
+                    TemplateError::SyntaxError(format!("render worker produced invalid UTF-8: {}", e))
+                        .into()
+                })
+            }
+            Some(st) if st.code() == Some(2) => {
+                let err_text = String::from_utf8_lossy(&err_bytes).trim().to_string();
+                let (kind, msg) = err_text.split_once(':').unwrap_or(("syntax", err_text.as_str()));
+                let te = match kind {
+                    "undef" => TemplateError::UndefinedVariable(msg.to_string()),
+                    "limit" => TemplateError::ExecutionLimit(msg.to_string()),
+                    _ => TemplateError::SyntaxError(msg.to_string()),
+                };
+                Err(te.into())
+            }
+            Some(st) => {
+                let detail = match st.code() {
+                    Some(c) => format!("exit code {}", c),
+                    None => "signal termination (resource or recursion limit)".to_string(),
+                };
+                Err(TemplateError::ExecutionLimit(format!(
+                    "template render worker aborted: {}",
+                    detail
+                ))
+                .into())
+            }
+            None => Err(TemplateError::ExecutionLimit(
+                "template render worker failed to complete".to_string(),
+            )
+            .into()),
+        }
+    };
+
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
+            tokio::task::block_in_place(execute)
+        }
+        _ => execute(),
+    }
+}
+
+/// Collect `scoped_root` and its transitive dependencies from `TEMPLATE_SOURCES`
+/// so only the requesting tenant's template closure enters the isolated worker.
+fn collect_template_closure(scoped_root: &str) -> Result<HashMap<String, String>, TemplateError> {
+    let graph = TEMPLATE_DEPS
+        .read()
+        .map_err(|e| TemplateError::StorageError(format!("Failed to acquire template-deps lock: {}", e)))?;
+    let sources = TEMPLATE_SOURCES
+        .read()
+        .map_err(|e| TemplateError::StorageError(format!("Failed to acquire template-sources lock: {}", e)))?;
+
+    let mut closure = HashMap::new();
+    let mut stack = vec![scoped_root.to_string()];
+    let mut total_bytes = 0usize;
+
+    while let Some(key) = stack.pop() {
+        if closure.contains_key(&key) {
+            continue;
+        }
+        if let Some(src) = sources.get(&key) {
+            total_bytes = total_bytes.saturating_add(src.len());
+            if total_bytes > MAX_TEMPLATE_CLOSURE_BYTES {
+                return Err(TemplateError::ExecutionLimit(format!(
+                    "template closure exceeds {} byte limit",
+                    MAX_TEMPLATE_CLOSURE_BYTES
+                )));
+            }
+            closure.insert(key.clone(), src.clone());
+        } else if key == scoped_root {
+            return Err(TemplateError::NotFound(scoped_root.to_string()));
+        }
+        if let Some(deps) = graph.get(&key) {
+            for dep in deps {
+                if !closure.contains_key(dep) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+
+    Ok(closure)
 }
 
 /// Return true if making `id` include `new_deps` would create a circular
@@ -293,11 +667,26 @@ fn from_service_id(service_id: &str) -> Option<&str> {
 fn extract_includes(content: &str) -> Vec<String> {
     lazy_static! {
         static ref INCLUDE_PATTERN: Regex = Regex::new(
-            r#"\{%\s*include\s+['"]([^'"]+)['"]\s*%\}"#
+            r#"\{%[-+]?\s*include\s+['"]([^'"]+)['"]\s*[-+]?%\}"#
         ).unwrap();
     }
 
     INCLUDE_PATTERN
+        .captures_iter(content)
+        .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
+}
+
+/// Extract all referenced template names (`include`, `extends`, `import`) so
+/// `TEMPLATE_DEPS` and isolated worker closures carry complete dependency graphs.
+fn extract_template_refs(content: &str) -> Vec<String> {
+    lazy_static! {
+        static ref REF_PATTERN: Regex = Regex::new(
+            r#"\{%[-+]?\s*(?:include|extends|import)\s+['"]([^'"]+)['"]"#
+        ).unwrap();
+    }
+
+    REF_PATTERN
         .captures_iter(content)
         .filter_map(|cap| cap.get(1).map(|m| m.as_str().to_owned()))
         .collect()
@@ -423,13 +812,15 @@ fn validate_template_id(id: &str) -> Result<(), TemplateError> {
 /// Validate and normalize `site_id` for per-site template isolation.
 ///
 /// Empty `site_id` maps to `"default"` for legacy/internal callers.
-/// Rejects `"__"` (the internal separator between site and template ID) and
-/// path/key delimiters so two sites can never collide on the same Tera key.
+/// Rejects `|` (the injective internal separator between site and template ID),
+/// `"__"` (legacy separator), and path/key delimiters so two sites can never
+/// collide on the same Tera key — even when a site ID ends with `_`.
 fn normalize_site_id(site_id: &str) -> Result<&str, TemplateError> {
     if site_id.is_empty() {
         return Ok("default");
     }
-    if site_id.contains("__")
+    if site_id.contains(TEMPLATE_KEY_SEP)
+        || site_id.contains("__")
         || site_id.contains('/')
         || site_id.contains('\\')
         || site_id.contains('\0')
@@ -446,22 +837,26 @@ fn normalize_site_id(site_id: &str) -> Result<&str, TemplateError> {
     Ok(site_id)
 }
 
-/// Strip a leading `{site}__` prefix if `tenant_guard::own_templates` already
+/// Strip a leading `{site}|` prefix if `tenant_guard::own_templates` already
 /// stamped it, so guard-level scoping and CMS-handler-level `*_for_site` scoping
 /// compose idempotently without double-prefixing keys.
 fn strip_same_site_prefix<'a>(site: &str, id: &'a str) -> &'a str {
     id.strip_prefix(site)
-        .and_then(|rest| rest.strip_prefix("__"))
+        .and_then(|rest| rest.strip_prefix(TEMPLATE_KEY_SEP))
         .filter(|bare| !bare.is_empty())
         .unwrap_or(id)
 }
 
 /// Internal Tera & dependency-graph key for a template owned by `site_id`.
+///
+/// Because `site_id` cannot contain `|`, the first `|` uniquely separates
+/// `site_id` from `bare`, preventing collisions such as `("foo_", "bar")` vs
+/// `("foo", "_bar")`.
 pub fn scoped_template_key(site_id: &str, id: &str) -> Result<String, TemplateError> {
     let site = normalize_site_id(site_id)?;
     let bare = strip_same_site_prefix(site, id);
     validate_template_id(bare)?;
-    Ok(format!("{}__{}", site, bare))
+    Ok(format!("{}{}{}", site, TEMPLATE_KEY_SEP, bare))
 }
 
 /// Hash-tagged ValKey key for a template owned by `site_id`.
@@ -487,7 +882,7 @@ pub fn names_a_template_otherwise(content: &str) -> bool {
 }
 
 /// Rewrite every `{% include|extends|import 'name' %}` directive in `content` so it
-/// resolves inside `site_id`'s own Tera namespace (`{site_id}__{name}`).
+/// resolves inside `site_id`'s own Tera namespace (`{site_id}|{name}`).
 pub fn rewrite_site_includes(site_id: &str, content: &str) -> Result<String, TemplateError> {
     let site = normalize_site_id(site_id)?;
     if names_a_template_otherwise(content) {
@@ -507,24 +902,26 @@ pub fn rewrite_site_includes(site_id: &str, content: &str) -> Result<String, Tem
     Ok(NAMED_INCLUDE
         .replace_all(content, |c: &regex::Captures| {
             let bare = strip_same_site_prefix(site, &c[3]);
-            format!("{}{}{}__{}{}", &c[1], &c[2], site, bare, &c[2])
+            format!("{}{}{}{}{}{}", &c[1], &c[2], site, TEMPLATE_KEY_SEP, bare, &c[2])
         })
         .into_owned())
 }
 
-/// Register a template in the in-memory Tera engine and `TEMPLATE_DEPS` graph for `site_id`
-/// (without touching ValKey). Returns `(scoped_key, clean_partials)`.
+/// Register a template in the in-memory Tera engine, `TEMPLATE_SOURCES`, and `TEMPLATE_DEPS`
+/// graph for `site_id` (without touching ValKey). Returns `(scoped_key, clean_partials)`.
 fn register_template_in_memory_for_site(
     site_id: &str,
     id: &str,
     content: &str,
 ) -> IntegrationResult<(String, Vec<String>)> {
+    validate_template_safety(content).map_err(IntegrationError::from)?;
     let scoped_id = scoped_template_key(site_id, id).map_err(IntegrationError::from)?;
     let rewritten = rewrite_site_includes(site_id, content).map_err(IntegrationError::from)?;
 
-    // Extract clean unprefixed partial names for callers, and scoped names for TEMPLATE_DEPS
+    // Extract clean unprefixed partial names for callers, and all scoped refs for TEMPLATE_DEPS
     let partials = extract_includes(content);
-    let scoped_partials: Vec<String> = partials
+    let refs = extract_template_refs(content);
+    let scoped_deps: Vec<String> = refs
         .iter()
         .map(|p| scoped_template_key(site_id, p))
         .collect::<Result<Vec<_>, _>>()
@@ -538,7 +935,7 @@ fn register_template_in_memory_for_site(
                 format!("Failed to acquire template-deps lock: {}", e),
             )
         })?;
-        if template_include_cycle(&graph, &scoped_id, &scoped_partials) {
+        if template_include_cycle(&graph, &scoped_id, &scoped_deps) {
             return Err(TemplateError::CompilationFailed(format!(
                 "Template '{}' introduces a circular include dependency",
                 id
@@ -569,7 +966,7 @@ fn register_template_in_memory_for_site(
                 format!("Failed to acquire template-deps lock: {}", e),
             )
         })?;
-        if template_include_cycle(&graph, &scoped_id, &scoped_partials) {
+        if template_include_cycle(&graph, &scoped_id, &scoped_deps) {
             if let Ok(mut tera) = TERA_ENGINE.write() {
                 tera.templates.remove(&scoped_id);
             }
@@ -579,7 +976,18 @@ fn register_template_in_memory_for_site(
             ))
             .into());
         }
-        graph.insert(scoped_id.clone(), scoped_partials);
+        graph.insert(scoped_id.clone(), scoped_deps);
+    }
+
+    // Retain rewritten source for isolated OS-process rendering
+    {
+        let mut sources = TEMPLATE_SOURCES.write().map_err(|e| {
+            IntegrationError::new(
+                IntegrationErrorKind::ScriptExecution,
+                format!("Failed to acquire template-sources lock: {}", e),
+            )
+        })?;
+        sources.insert(scoped_id.clone(), rewritten);
     }
 
     Ok((scoped_id, partials))
@@ -646,6 +1054,9 @@ pub fn register_template_for_site(
         if let Ok(mut graph) = TEMPLATE_DEPS.write() {
             graph.remove(&scoped_id);
         }
+        if let Ok(mut sources) = TEMPLATE_SOURCES.write() {
+            sources.remove(&scoped_id);
+        }
         return Err(e);
     }
 
@@ -661,60 +1072,23 @@ pub fn register_template(
     register_template_for_site("default", id, content, config)
 }
 
-/// Render an already-registered Tera template (`scoped_id`) with the 5-second timeout.
+/// Render an already-registered Tera template (`scoped_id`) inside the
+/// process-isolated `gnode-render-worker` with hard kernel memory/stack/CPU
+/// limits and a 5-second wall-clock `SIGKILL` timeout.
 fn render_registered_template_with_timeout(
     scoped_id: &str,
-    display_id: &str,
+    _display_id: &str,
     variables: &Value,
 ) -> IntegrationResult<String> {
-    let context = Context::from_serialize(variables).map_err(|e| {
-        IntegrationError::new(
-            IntegrationErrorKind::ScriptExecution,
-            format!("Failed to build template context: {}", e),
-        )
-    })?;
-
-    let template_key = scoped_id.to_string();
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let result = TERA_ENGINE
-            .read()
-            .map_err(|e| TemplateError::SyntaxError(format!("Failed to acquire Tera read lock: {}", e)))
-            .and_then(|tera| {
-                tera.render(&template_key, &context).map_err(|e| {
-                    let error_msg = e.to_string();
-                    if error_msg.contains("variable") && error_msg.contains("not found") {
-                        TemplateError::UndefinedVariable(error_msg)
-                    } else if error_msg.contains("recursion") {
-                        TemplateError::ExecutionLimit(error_msg)
-                    } else {
-                        TemplateError::SyntaxError(error_msg)
-                    }
-                })
-            });
-        let _ = tx.send(result);
-    });
-
-    let wait = || rx.recv_timeout(Duration::from_secs(RENDER_TIMEOUT_SECS));
-    let recv_res = match tokio::runtime::Handle::try_current() {
-        Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
-            tokio::task::block_in_place(wait)
-        }
-        _ => wait(),
-    };
-    match recv_res {
-        Ok(result) => result.map_err(IntegrationError::from),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(TemplateError::ExecutionLimit(format!(
-            "Template '{}' rendering exceeded {}s timeout",
-            display_id, RENDER_TIMEOUT_SECS
-        ))
-        .into()),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(TemplateError::ExecutionLimit(
-            "Template rendering thread panicked".to_string(),
-        )
-        .into()),
-    }
+    validate_variables_size(variables).map_err(IntegrationError::from)?;
+    let closure = collect_template_closure(scoped_id).map_err(IntegrationError::from)?;
+    run_isolated_render(
+        closure,
+        scoped_id,
+        variables,
+        Duration::from_secs(RENDER_TIMEOUT_SECS),
+        MAX_RENDER_OUTPUT_BYTES,
+    )
 }
 
 /// Render a template registered for `site_id` with variable substitution.
@@ -788,98 +1162,21 @@ pub fn render_template(
 /// )?;
 /// ```
 pub fn render_string(template: &str, variables: &Value) -> IntegrationResult<String> {
-    if template.len() > MAX_RENDER_STRING_TEMPLATE_BYTES {
-        return Err(TemplateError::ExecutionLimit(format!(
-            "render_string template size {} exceeds {} byte limit",
-            template.len(),
-            MAX_RENDER_STRING_TEMPLATE_BYTES
-        ))
-        .into());
-    }
-    let vars_len = serde_json::to_string(variables).map(|s| s.len()).unwrap_or(0);
-    if vars_len > MAX_RENDER_STRING_VARS_BYTES {
-        return Err(TemplateError::ExecutionLimit(format!(
-            "render_string variables size {} exceeds {} byte limit",
-            vars_len, MAX_RENDER_STRING_VARS_BYTES
-        ))
-        .into());
-    }
-    let for_depth = max_for_loop_depth(template);
-    if for_depth > MAX_AD_HOC_FOR_DEPTH {
-        return Err(TemplateError::ExecutionLimit(format!(
-            "render_string nested loop depth {} exceeds limit {}",
-            for_depth, MAX_AD_HOC_FOR_DEPTH
-        ))
-        .into());
-    }
+    validate_template_safety(template).map_err(IntegrationError::from)?;
+    validate_variables_size(variables).map_err(IntegrationError::from)?;
 
-    let deadline = Instant::now() + Duration::from_millis(RENDER_STRING_TIMEOUT_MS);
-    let template_owned = template.to_string();
-    let context = Context::from_serialize(variables).map_err(|e| {
-        IntegrationError::new(
-            IntegrationErrorKind::ScriptExecution,
-            format!("Failed to build template context: {}", e),
-        )
-    })?;
+    // Use `.html` extension so Tera auto-escaping is always active (P2DF003 fix).
+    let temp_id = "__temp__.html";
+    let mut templates = HashMap::with_capacity(1);
+    templates.insert(temp_id.to_string(), template.to_string());
 
-    // If invoked from inside the Tokio multi-threaded Concurrent lane, move
-    // both the slot wait and the render wait off the Tokio worker via
-    // `block_in_place` so other tenants' commands (e.g. `ping`) never starve.
-    let run_budgeted = move || -> IntegrationResult<String> {
-        let slot = AdHocRenderSlot::acquire(deadline).map_err(IntegrationError::from)?;
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _slot = slot;
-            let mut tera = Tera::default();
-            no_environment(&mut tera);
-            tera.autoescape_on(vec![".html", ".htm", ".xml"]);
-
-            // Use .html extension to ensure auto-escaping (P2DF003 fix)
-            let temp_id = "__temp__.html";
-            let res = tera
-                .add_raw_template(temp_id, &template_owned)
-                .map_err(|e| TemplateError::SyntaxError(format!("Failed to parse template: {}", e)))
-                .and_then(|()| {
-                    tera.render(temp_id, &context)
-                        .map_err(|e| TemplateError::SyntaxError(e.to_string()))
-                })
-                .and_then(|out| {
-                    if out.len() > MAX_RENDER_OUTPUT_BYTES {
-                        Err(TemplateError::ExecutionLimit(format!(
-                            "render_string output size {} exceeds {} byte limit",
-                            out.len(),
-                            MAX_RENDER_OUTPUT_BYTES
-                        )))
-                    } else {
-                        Ok(out)
-                    }
-                });
-            let _ = tx.send(res);
-        });
-
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .unwrap_or(Duration::ZERO);
-        match rx.recv_timeout(remaining) {
-            Ok(result) => result.map_err(IntegrationError::from),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(TemplateError::ExecutionLimit(format!(
-                "render_string exceeded {}ms execution budget",
-                RENDER_STRING_TIMEOUT_MS
-            ))
-            .into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(TemplateError::ExecutionLimit(
-                "render_string worker panicked".to_string(),
-            )
-            .into()),
-        }
-    };
-
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread) => {
-            tokio::task::block_in_place(run_budgeted)
-        }
-        _ => run_budgeted(),
-    }
+    run_isolated_render(
+        templates,
+        temp_id,
+        variables,
+        Duration::from_millis(RENDER_STRING_TIMEOUT_MS),
+        MAX_RENDER_OUTPUT_BYTES,
+    )
 }
 
 /// Delete a template for `site_id` from Tera engine, `TEMPLATE_DEPS`, and ValKey.
@@ -901,6 +1198,9 @@ pub fn delete_template_for_site(
     }
     if let Ok(mut graph) = TEMPLATE_DEPS.write() {
         graph.remove(&scoped_id);
+    }
+    if let Ok(mut sources) = TEMPLATE_SOURCES.write() {
+        sources.remove(&scoped_id);
     }
 
     let template_key = valkey_template_key(site_id, id).map_err(IntegrationError::from)?;
@@ -934,7 +1234,7 @@ fn invalidate_in_memory_for_site(
 ) -> IntegrationResult<(Vec<String>, Vec<String>)> {
     let site = normalize_site_id(site_id).map_err(IntegrationError::from)?;
     let scoped_root = scoped_template_key(site, template_id).map_err(IntegrationError::from)?;
-    let prefix = format!("{}__", site);
+    let prefix = format!("{}{}", site, TEMPLATE_KEY_SEP);
 
     let graph = TEMPLATE_DEPS.read().map_err(|e| {
         IntegrationError::new(
@@ -982,6 +1282,11 @@ fn invalidate_in_memory_for_site(
     if let Ok(mut tera) = TERA_ENGINE.write() {
         for scoped in &invalidated_scoped {
             tera.templates.remove(scoped);
+        }
+    }
+    if let Ok(mut sources) = TEMPLATE_SOURCES.write() {
+        for scoped in &invalidated_scoped {
+            sources.remove(scoped);
         }
     }
 
@@ -1115,7 +1420,7 @@ pub fn get_template_dependencies_for_site(
 ) -> IntegrationResult<Vec<String>> {
     let site = normalize_site_id(site_id).map_err(IntegrationError::from)?;
     let scoped_id = scoped_template_key(site, template_id).map_err(IntegrationError::from)?;
-    let prefix = format!("{}__", site);
+    let prefix = format!("{}{}", site, TEMPLATE_KEY_SEP);
 
     let graph = TEMPLATE_DEPS.read().map_err(|e| {
         IntegrationError::new(
@@ -1448,32 +1753,81 @@ mod tests {
 
         // iso_a templates were evicted from Tera, iso_b templates are still present and renderable
         let tera = TERA_ENGINE.read().unwrap();
-        assert!(!tera.templates.contains_key("iso_a__part"));
-        assert!(!tera.templates.contains_key("iso_a__page"));
-        assert!(tera.templates.contains_key("iso_b__part"));
-        assert!(tera.templates.contains_key("iso_b__page"));
+        assert!(!tera.templates.contains_key("iso_a|part"));
+        assert!(!tera.templates.contains_key("iso_a|page"));
+        assert!(tera.templates.contains_key("iso_b|part"));
+        assert!(tera.templates.contains_key("iso_b|page"));
         drop(tera);
 
-        let html_b = render_registered_template_with_timeout("iso_b__page", "page", &json!({}))
+        let html_b = render_registered_template_with_timeout("iso_b|page", "page", &json!({}))
             .expect("iso_b page still renders");
         assert_eq!(html_b, "B-part");
     }
 
     #[test]
     fn site_scoped_keys_and_validation() {
-        assert_eq!(scoped_template_key("site_a", "homepage").unwrap(), "site_a__homepage");
+        assert_eq!(scoped_template_key("site_a", "homepage").unwrap(), "site_a|homepage");
         assert_eq!(valkey_template_key("site_a", "homepage").unwrap(), "{site_a}:template:homepage");
-        assert_eq!(scoped_template_key("", "homepage").unwrap(), "default__homepage");
-        // Idempotent when tenant_guard::own_templates has already stamped `{site}__`
-        assert_eq!(scoped_template_key("site_a", "site_a__homepage").unwrap(), "site_a__homepage");
-        assert_eq!(valkey_template_key("site_a", "site_a__homepage").unwrap(), "{site_a}:template:homepage");
+        assert_eq!(scoped_template_key("", "homepage").unwrap(), "default|homepage");
+        // Idempotent when tenant_guard::own_templates has already stamped `{site}|`
+        assert_eq!(scoped_template_key("site_a", "site_a|homepage").unwrap(), "site_a|homepage");
+        assert_eq!(valkey_template_key("site_a", "site_a|homepage").unwrap(), "{site_a}:template:homepage");
         assert_eq!(
-            rewrite_site_includes("site_a", r#"{% include "site_a__header" %}"#).unwrap(),
-            r#"{% include "site_a__header" %}"#
+            rewrite_site_includes("site_a", r#"{% include "site_a|header" %}"#).unwrap(),
+            r#"{% include "site_a|header" %}"#
         );
         // Another site's prefix is NOT stripped — still scoped under site_a
-        assert_eq!(scoped_template_key("site_a", "site_b__homepage").unwrap(), "site_a__site_b__homepage");
+        assert_eq!(scoped_template_key("site_a", "site_b|homepage").unwrap(), "site_a|site_b|homepage");
+        // Round-2 regression: site IDs ending with `_` never collide with leading `_` template IDs
+        let k1 = scoped_template_key("foo_", "bar").unwrap();
+        let k2 = scoped_template_key("foo", "_bar").unwrap();
+        assert_ne!(k1, k2, "site IDs ending in `_` must not collide");
+        assert_eq!(k1, "foo_|bar");
+        assert_eq!(k2, "foo|_bar");
+        assert!(scoped_template_key("bad|site", "homepage").is_err());
         assert!(scoped_template_key("bad__site", "homepage").is_err());
         assert!(scoped_template_key("bad:site", "homepage").is_err());
+    }
+
+    #[test]
+    fn round2_recursive_macro_and_memory_bomb_do_not_crash_or_bloat_daemon() {
+        // 1. Round-2 High #2: 73-byte recursive Tera macro (direct & mutual)
+        let direct_rec = "{% macro a() %}{{ self::a() }}{% endmacro %}{{ self::a() }}";
+        assert!(render_string(direct_rec, &json!({})).is_err());
+        assert!(register_template_in_memory_for_site("dos_a", "rec", direct_rec).is_err());
+
+        let mutual_rec =
+            "{% macro a() %}{{ self::b() }}{% endmacro %}{% macro b() %}{{ self::a() }}{% endmacro %}{{ self::a() }}";
+        assert!(render_string(mutual_rec, &json!({})).is_err());
+        assert!(register_template_in_memory_for_site("dos_a", "mrec", mutual_rec).is_err());
+
+        // Also test the worker directly bypassing static check: kernel RLIMIT_STACK
+        // must kill ONLY the child process and return a clean ExecutionLimit error!
+        let mut raw_rec = HashMap::new();
+        raw_rec.insert("evil.html".to_string(), direct_rec.to_string());
+        let res = run_isolated_render(
+            raw_rec,
+            "evil.html",
+            &json!({}),
+            Duration::from_millis(1000),
+            MAX_RENDER_OUTPUT_BYTES,
+        );
+        assert!(res.is_err(), "worker must catch raw recursive macro without crashing parent");
+
+        // 2. Round-2 High #3: quadratic string-doubling memory bomb (would allocate 555 MB in-process)
+        let mem_bomb = "{% set s = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' %}{% for i in range(end=24) %}{% set_global s = s ~ s %}{% endfor %}{{ s }}";
+        let bomb_res = render_string(mem_bomb, &json!({}));
+        assert!(bomb_res.is_err(), "memory bomb must be killed by worker RLIMIT_AS/timeout");
+
+        // Also via registered site template path
+        let (scoped_bomb, _) =
+            register_template_in_memory_for_site("dos_b", "bomb", mem_bomb).expect("valid syntax");
+        let reg_bomb_res =
+            render_registered_template_with_timeout(&scoped_bomb, "bomb", &json!({}));
+        assert!(reg_bomb_res.is_err(), "registered template bomb must also be killed");
+
+        // 3. Subsequent normal render succeeds cleanly right after both attacks
+        let ok = render_string("Alive: {{ x }}", &json!({"x": 42})).expect("daemon still healthy");
+        assert_eq!(ok, "Alive: 42");
     }
 }

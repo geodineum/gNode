@@ -29,13 +29,13 @@ fn connect() -> Option<(redis::Connection, Constellation)> {
     let c = Constellation::new(NS);
     c.publish_schema(&mut conn, &s).unwrap();
     c.ensure(&mut conn).unwrap();
-    for n in ["aesir-solutions", "squad"] {
+    for n in ["node-alpha", "node-beta"] {
         c.register(&mut conn, &encode(&s, &Declared::new(n, "1", "global").word("node_role", "full_node")).unwrap()).unwrap();
     }
     c.register(&mut conn, &encode(&s, &Declared::new("gflow", "3.3", "production").words("protocol", &["gnode_stream"]).words("domain", &["workflow"]).word("implementation_language", "rust")).unwrap()).unwrap();
     c.register(&mut conn, &encode(&s, &Declared::new("geodine", "3.3", "production").words("protocol", &["gnode_stream"]).words("domain", &["ml_inference"]).word("implementation_language", "php").fraction("fundamentality", 0.5)).unwrap()).unwrap();
     c.register(&mut conn, &encode(&s, &Declared::new("nierto_com", "3.1", "production").words("protocol", &["http_rest"])).unwrap()).unwrap();
-    for (node, w) in [("aesir-solutions", 2u32), ("squad", 1)] {
+    for (node, w) in [("node-alpha", 2u32), ("node-beta", 1)] {
         let p = Placement { of: "gflow".into(), on: node.into(), env: "production".into(), heartbeat: "gflow".into(), heartbeat_env: None, weight: w };
         c.place(&mut conn, &p, &encode(&s, &Declared::new(&p.id(), "4.2", "production")).unwrap()).unwrap();
     }
@@ -61,10 +61,10 @@ fn an_entity_target_routes_to_a_placement_stream_by_the_ring() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(streams["{gflow}:gnode:unified:production:aesir-solutions"], 20, "2:1 by declared weight, exactly");
-    assert_eq!(streams["{gflow}:gnode:unified:production:squad"], 10);
+    assert_eq!(streams["{gflow}:gnode:unified:production:node-alpha"], 20, "2:1 by declared weight, exactly");
+    assert_eq!(streams["{gflow}:gnode:unified:production:node-beta"], 10);
     assert!(matches!(resolve_one_topology(&mut conn, &c, "nierto_com", "nierto_com", SITE_STREAM), RelayDecision::Local));
-    assert!(matches!(resolve_one_topology(&mut conn, &c, "nierto_com", "gflow", "{gflow}:gnode:unified:production:squad"), RelayDecision::NotFound(ref r) if r.contains("site")),
+    assert!(matches!(resolve_one_topology(&mut conn, &c, "nierto_com", "gflow", "{gflow}:gnode:unified:production:node-beta"), RelayDecision::NotFound(ref r) if r.contains("site")),
         "a site has no reader: refused, never a fabricated stream");
     assert!(matches!(resolve_one_topology(&mut conn, &c, "nobody", "nierto_com", SITE_STREAM), RelayDecision::NotFound(_)));
     assert!(matches!(resolve_one_topology(&mut conn, &c, "geodine", "nierto_com", SITE_STREAM), RelayDecision::NotFound(ref r) if r.contains("placement")),
@@ -85,7 +85,7 @@ fn a_capability_query_picks_the_service_by_colour() {
     }
     assert!(matches!(resolve_one_topology(&mut conn, &c, r#"{"facets":{"domain":["search"]}}"#, "nierto_com", SITE_STREAM), RelayDecision::NotFound(_)));
     assert!(matches!(resolve_one_topology(&mut conn, &c, r#"{"capabilities":{"domain_primary":0.5}}"#, "nierto_com", SITE_STREAM), RelayDecision::Error(_)), "the numeric form is refused by name");
-    assert!(matches!(resolve_one_topology(&mut conn, &c, r#"{"facets":{"protocol":["http_rest"]}}"#, "gflow", "{gflow}:gnode:unified:production:squad"), RelayDecision::NotFound(_)),
+    assert!(matches!(resolve_one_topology(&mut conn, &c, r#"{"facets":{"protocol":["http_rest"]}}"#, "gflow", "{gflow}:gnode:unified:production:node-beta"), RelayDecision::NotFound(_)),
         "a query that only matches sites finds no relay target");
 }
 
@@ -100,7 +100,7 @@ fn the_departure_closes_the_placements_in_flight_entry_on_arrival() {
     c.depart(&mut conn, &target_placement, "cid-9", 1_700_000_000_000).unwrap();
     assert_eq!(c.in_flight(&mut conn, &target_placement, 1_700_000_000_001, 30_000).unwrap(), 1);
     let fields: HashMap<String, String> = [("ri".to_string(), "cid-9".to_string()), ("st".to_string(), "ok".to_string())].into_iter().collect();
-    let observed = roundtrip::note_arrival(&mut conn, NS, "{gflow}:gnode:unified:production:aesir-solutions", "1700000000007-0", &fields, false);
+    let observed = roundtrip::note_arrival(&mut conn, NS, "{gflow}:gnode:unified:production:node-alpha", "1700000000007-0", &fields, false);
     assert!(observed, "the trip settled and the provider was credited");
     assert_eq!(c.in_flight(&mut conn, &target_placement, 1_700_000_000_010, 30_000).unwrap(), 0, "arrival closed the in-flight entry");
 }

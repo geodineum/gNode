@@ -408,7 +408,7 @@ impl ComputeHandler {
                                     self.spawn_request_handler(&site_id, &req_id);
                                 }
                                 StreamEntry::Malformed(why) => {
-                                    if malformed_warned.get(&stream_name).map_or(true, |last| last.elapsed() > Duration::from_secs(3600)) {
+                                    if malformed_warned.get(&stream_name).is_none_or(|last| last.elapsed() > Duration::from_secs(3600)) {
                                         malformed_warned.insert(stream_name.clone(), Instant::now());
                                         let mut names: Vec<&str> = fields.keys().map(String::as_str).collect();
                                         names.sort_unstable();

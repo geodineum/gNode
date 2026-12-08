@@ -358,6 +358,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Start the daemon
     Start,
@@ -822,7 +823,7 @@ fn stop_daemon(redis_url: &str, environment: &str, stream_prefix: &str) -> Resul
 
     // Only THIS node's daemon. The pid keys are shared — every node in the
     // constellation writes one — and `kill` resolves a PID in the LOCAL namespace,
-    // so scanning them all meant running `kill <squad's pid>` here. It failed
+    // so scanning them all meant running `kill <node-beta's pid>` here. It failed
     // harmlessly ("No such process") only because that number happened not to
     // exist locally; on a collision this would have killed an unrelated process,
     // as root.

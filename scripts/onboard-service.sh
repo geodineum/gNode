@@ -868,7 +868,7 @@ fi
 # A written config is a CLAIM; only a dispatched message is PROOF. Every mail
 # defect so far reported success at write time and failed at dispatch (the
 # smtp_user schema gap; the RFC-5322 from_name parentheses that silently ate
-# weeks of palaciodeobras mail). When an email channel exists, push a real
+# weeks of example-tenant mail). When an email channel exists, push a real
 # dispatchable message through the full pipeline and read the journal verdict.
 # NOT type=test: the daemon drops those in production, ACKs them and logs
 # nothing, so the probe built to catch silent dispatch failures was itself

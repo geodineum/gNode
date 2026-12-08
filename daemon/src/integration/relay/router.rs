@@ -59,7 +59,7 @@ pub fn filters_from_query(query: &serde_json::Value) -> Result<(String, crate::c
 }
 
 /// Candidates ranked for a capability relay: health high, execution priority high, oldest first.
-pub fn rank_candidates(records: &mut Vec<serde_json::Value>) {
+pub fn rank_candidates(records: &mut [serde_json::Value]) {
     let score = |r: &serde_json::Value, axis: &str| r["q"][axis].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     records.sort_by(|a, b| {
         score(b, "health").cmp(&score(a, "health"))

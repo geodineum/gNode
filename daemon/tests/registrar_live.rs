@@ -39,10 +39,10 @@ fn heartbeat(conn: &mut redis::Connection, c: &Constellation, env: &str, comp: &
 #[ignore]
 fn the_live_census_shape_yields_placements_and_health() {
     let Some((mut conn, c, s)) = connect() else { return };
-    let mut w = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("aesir-solutions"));
+    let mut w = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("node-alpha"));
     w.declare_self(&mut conn, &c).unwrap();
-    let squad = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("squad"));
-    squad.declare_self(&mut conn, &c).unwrap();
+    let node_beta = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("node-beta"));
+    node_beta.declare_self(&mut conn, &c).unwrap();
 
     // The live census: components and daemon-services as they are named today.
     c.register(&mut conn, &encode(&s, &Declared::new("gFlow", "2", "global").words("protocol", &["gnode_stream"])).unwrap()).unwrap();
@@ -54,12 +54,12 @@ fn the_live_census_shape_yields_placements_and_health() {
     c.register(&mut conn, &encode(&s, &Declared::new("nierto_com", "3.1", "production").words("protocol", &["http_rest"])).unwrap()).unwrap();
 
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    heartbeat(&mut conn, &c, "all", "gnode-daemon", "aesir-solutions", now - 10);
-    heartbeat(&mut conn, &c, "all", "gnode-daemon", "squad", now - 20);
-    heartbeat(&mut conn, &c, "production", "gflow", "aesir-solutions", now - 21);
-    heartbeat(&mut conn, &c, "production", "gschedule", "aesir-solutions", now - 23);
-    heartbeat(&mut conn, &c, "production", "gshield", "aesir-solutions", now - 48);
-    heartbeat(&mut conn, &c, "production", "geodine", "squad", now - 5);
+    heartbeat(&mut conn, &c, "all", "gnode-daemon", "node-alpha", now - 10);
+    heartbeat(&mut conn, &c, "all", "gnode-daemon", "node-beta", now - 20);
+    heartbeat(&mut conn, &c, "production", "gflow", "node-alpha", now - 21);
+    heartbeat(&mut conn, &c, "production", "gschedule", "node-alpha", now - 23);
+    heartbeat(&mut conn, &c, "production", "gshield", "node-alpha", now - 48);
+    heartbeat(&mut conn, &c, "production", "geodine", "node-beta", now - 5);
     let _: () = redis::cmd("SET").arg(c.heartbeat_key("production", "comms", "")).arg(r#"{"ts":1,"pid":1,"comp":"comms"}"#).query(&mut conn).unwrap();
     // the key above ends with a trailing colon from an empty node; the pre-contract writer has no colon at all:
     let _: () = redis::cmd("DEL").arg(c.heartbeat_key("production", "comms", "")).query(&mut conn).unwrap();
@@ -69,10 +69,10 @@ fn the_live_census_shape_yields_placements_and_health() {
     assert!(r.leased);
     assert_eq!(r.heartbeats, 7);
     assert_eq!(r.unparsed, vec!["{geodineum}:gnode:heartbeat:production:comms"], "COMMS without a node segment cannot be placed");
-    assert_eq!(r.unmatched, vec!["{geodineum}:gnode:heartbeat:production:geodine:squad"], "no entity named geodine");
+    assert_eq!(r.unmatched, vec!["{geodineum}:gnode:heartbeat:production:geodine:node-beta"], "no entity named geodine");
     let mut placed = r.placed.clone();
     placed.sort();
-    assert_eq!(placed, vec!["gFlow@aesir-solutions", "gSchedule@aesir-solutions", "gflow@aesir-solutions", "gschedule@aesir-solutions", "gshield@aesir-solutions"],
+    assert_eq!(placed, vec!["gFlow@node-alpha", "gSchedule@node-alpha", "gflow@node-alpha", "gschedule@node-alpha", "gshield@node-alpha"],
         "a heartbeat proves the component (4.1) and the daemon-service (4.2); gnode-daemon placements were declared by the nodes themselves");
     assert_eq!((r.fresh, r.placements), (7, 7), "2 gNode@node + 5 from heartbeats, all fresh");
     let daemons = c.query(&mut conn, "3.3", &Filters::default(), 0).unwrap();
@@ -86,14 +86,14 @@ fn the_live_census_shape_yields_placements_and_health() {
     assert_eq!(r2.fresh, 7);
 
     // Another node cannot pass while the lease is held; after release it can.
-    let mut other = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("squad"));
+    let mut other = ConstellationWorker::new(vec![c.clone()], s.clone(), facts("node-beta"));
     assert!(!other.pass(&mut conn, &c).unwrap().leased);
-    release_lease(&mut conn, &c.lease_key(), "aesir-solutions");
+    release_lease(&mut conn, &c.lease_key(), "node-alpha");
     assert!(other.pass(&mut conn, &c).unwrap().leased);
-    assert!(hold_lease(&mut conn, &c.lease_key(), "squad"));
+    assert!(hold_lease(&mut conn, &c.lease_key(), "node-beta"));
 
     // gshield's heartbeat goes stale: its placement reads dead and gshield leaves the healthy set.
-    heartbeat(&mut conn, &c, "production", "gshield", "aesir-solutions", now - 300);
+    heartbeat(&mut conn, &c, "production", "gshield", "node-alpha", now - 300);
     let r3 = other.pass(&mut conn, &c).unwrap();
     assert_eq!(r3.fresh, 6);
     let gshield = c.query(&mut conn, "3.3", &Filters::default().facet("protocol", &["gnode_stream"]), 0).unwrap()

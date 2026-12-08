@@ -1,5 +1,5 @@
 #!/bin/bash
-# on aesir, no sudo: one daemon binary at a time on a throwaway ValKey with N sites: round trip of a
+# on node-alpha, no sudo: one daemon binary at a time on a throwaway ValKey with N sites: round trip of a
 # money command in the client's own pattern, ValKey ops per second and daemon CPU while idle.
 #   bash tests/pickup-latency/compare.sh <old-binary> <new-binary> [sites=16] [port=6394]
 set -uo pipefail
@@ -36,7 +36,7 @@ for _ in $(seq 20); do vk ping >/dev/null 2>&1 && break; sleep 0.3; done
 mkdir -p "$W/creds"; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/creds/valkey_daemon.password"; cp "$W/creds/valkey_daemon.password" "$W/creds/valkey.password"
 vk acl setuser gnode_daemon on ">$(<"$W/creds/valkey_daemon.password")" '~*' '&*' +@all >/dev/null
 printf 'VALKEY_HOST=127.0.0.1\nVALKEY_PORT=%s\nVALKEY_CREDS_PATH=%s\n' "$PORT" "$W/creds" > "$W/boot.env"; chmod 600 "$W/boot.env"
-start_one() { # <id> <binary>: a second competing consumer, as squad is
+start_one() { # <id> <binary>: a second competing consumer, as node-beta is
     ( cd "$TREE" && exec env GEODINEUM_BOOTSTRAP_DEV=1 GEODINEUM_BOOTSTRAP_FILE="$W/boot.env" VALKEY_HOST=127.0.0.1 VALKEY_PORT="$PORT" VALKEY_USER=gnode_daemon \
         GNODE_REDIS_AUTH_FILE="$W/creds/valkey_daemon.password" GEODINEUM_CREDENTIALS_DIR="$W/creds" \
         GNODE_FUNCTIONS_DIR="$TREE/daemon/functions" GNODE_TOPOLOGY_SCHEMA="$TREE/daemon/config/topology_schema.yaml" GNODE_SCHEMAS_DIR="$TREE/config/schemas" \

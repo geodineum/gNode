@@ -265,7 +265,7 @@ sudo geodineum deregister my_service --keep-cache    # keep cache and rate-limit
 ```
 
 `scripts/deregister-service.sh` is its ValKey half (intent, entity, keys, identity).
-A constellation that shares the service's namespace (`{coursematch}` is both) keeps its own keys.
+A constellation that shares the service's namespace (`{acme}` is both) keeps its own keys.
 
 **What Gets Deleted:**
 

@@ -51,7 +51,8 @@ REQ_STREAM="{${NS}}:gnode:grants:requests"
 LEDGER_STREAM="{${NS}}:gnode:grants:ledger"
 DEFAULT_TTL_HOURS="${GEODINEUM_GRANTS_TTL_HOURS:-72}"
 CRED_DIR="${GNODE_CREDENTIAL_DIR:-/etc/geodineum/credentials}"
-COMMS_ENV=/etc/geodineum/components/geodineum-comms/geodineum-comms.env
+COMMS_ENV="${COMMS_ENV:-/etc/geodineum/components/geodineum-comms/geodineum-comms.env}"
+COMMS_SIGNING_KEY="${COMMS_SIGNING_KEY:-/var/lib/geodineum-comms/receipt_signing.key}"
 
 log()  { echo "[grants] $*"; }
 die()  { echo "[grants] ERROR: $*" >&2; exit 1; }
@@ -289,7 +290,41 @@ watch)
             -d reply_markup='{"inline_keyboard":[]}' >/dev/null 2>&1 || true
     }
 
-    log "watching ${STREAM} (admins: ${ADMINS})"
+    # Verify an inbound HMAC key is available (fail closed).
+    # Uses the exact same domain/key derivation as Geodineum/scripts/watch-decisions.py
+    # (`geodineum-comms-inbound-v1`) so forged ValKey stream writes cannot approve grants.
+    if ! python3 -I - "$COMMS_ENV" "$COMMS_SIGNING_KEY" <<'PYEOF'
+import hashlib, os, sys
+env_path, key_file = sys.argv[1], sys.argv[2]
+env_map = {}
+if env_path and os.path.isfile(env_path):
+    try:
+        for line in open(env_path, "r", encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, _, v = line.partition("=")
+                env_map[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+raw = (os.environ.get("COMMS_INBOUND_HMAC_KEY", "") or env_map.get("COMMS_INBOUND_HMAC_KEY", "")).strip().strip("'\"")
+if raw:
+    sys.exit(0)
+if key_file and os.path.isfile(key_file):
+    try:
+        content = open(key_file, "r", encoding="utf-8").read().strip()
+        alg, sep, priv_hex = content.partition(":")
+        if sep and alg == "ed25519" and len(bytes.fromhex(priv_hex.strip())) >= 32:
+            sys.exit(0)
+    except (OSError, ValueError):
+        pass
+sys.exit(1)
+PYEOF
+    then
+        die "No inbound HMAC key — refusing to apply callbacks without MAC verification.
+  Looked at: COMMS_INBOUND_HMAC_KEY, ${COMMS_ENV}, and ${COMMS_SIGNING_KEY}"
+    fi
+
+    log "watching ${STREAM} (admins: ${ADMINS}, inbound MAC verified)"
     while :; do
         # One entry at a time: a decision that applies an ACL change should be
         # readable in the log as one line per decision. In --once mode this
@@ -305,24 +340,112 @@ watch)
             fi
             continue
         fi
-        EID=$(grep -oE '^[0-9]+-[0-9]+$' <<< "$RAW" | head -1)
-        FIELDS=$(printf '%s\n' "$RAW")
-        is_cb=$(awk '/^is_callback$/{getline; print}' <<< "$FIELDS")
-        txt=$(awk '/^text$/{getline; print}'        <<< "$FIELDS")
-        op=$(awk '/^operator_id$/{getline; print}'  <<< "$FIELDS")
-        chat=$(awk '/^chat_id$/{getline; print}'    <<< "$FIELDS")
-        cmid=$(awk '/^callback_message_id$/{getline; print}' <<< "$FIELDS")
+        # Parse stream entry and verify geodineum-comms-inbound-v1 HMAC (matching watch-decisions.py).
+        PARSED=$(python3 -I -c '
+import hashlib, hmac, os, re, sys
+
+INBOUND_MAC_DOMAIN = b"geodineum-comms-inbound-v1\n"
+INBOUND_MAC_VERSION = "1"
+INBOUND_MAC_FIELDS = (
+    "type",
+    "chat_id",
+    "operator_id",
+    "operator_name",
+    "text",
+    "reply_to_msg_id",
+    "channel_source",
+    "ts",
+    "chat_type",
+    "is_callback",
+    "callback_query_id",
+    "callback_message_id",
+)
+
+def derive_key(secret_bytes):
+    return hashlib.sha256(INBOUND_MAC_DOMAIN + secret_bytes).digest()
+
+def load_key(env_path, key_file):
+    env_map = {}
+    if env_path and os.path.isfile(env_path):
+        try:
+            for line in open(env_path, "r", encoding="utf-8"):
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, _, v = line.partition("=")
+                    env_map[k.strip()] = v.strip().strip("\x27\"")
+        except OSError:
+            pass
+    raw = (os.environ.get("COMMS_INBOUND_HMAC_KEY", "") or env_map.get("COMMS_INBOUND_HMAC_KEY", "")).strip().strip("\x27\"")
+    if raw:
+        return derive_key(raw.encode("utf-8"))
+    if key_file and os.path.isfile(key_file):
+        try:
+            content = open(key_file, "r", encoding="utf-8").read().strip()
+            alg, sep, priv_hex = content.partition(":")
+            if sep and alg == "ed25519":
+                seed = bytes.fromhex(priv_hex.strip())
+                if len(seed) >= 32:
+                    return derive_key(seed[:32])
+        except (OSError, ValueError):
+            pass
+    return None
+
+def verify_mac(key, stream, fields):
+    if not key or fields.get("inbound_mac_v") != INBOUND_MAC_VERSION:
+        return False
+    provided = fields.get("inbound_mac", "")
+    if len(provided) != 64:
+        return False
+    parts = [b"v=1\n"]
+    s_bytes = stream.encode("utf-8")
+    parts.append(f"stream={len(s_bytes)}:".encode("ascii") + s_bytes + b"\n")
+    for k in INBOUND_MAC_FIELDS:
+        v_bytes = fields.get(k, "").encode("utf-8")
+        parts.append(f"{k}={len(v_bytes)}:".encode("ascii") + v_bytes + b"\n")
+    expected = hmac.new(key, b"".join(parts), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, provided)
+
+stream, env_path, key_file = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = sys.stdin.read().splitlines()
+eid = ""
+idx = 0
+for i, line in enumerate(lines):
+    if re.fullmatch(r"[0-9]+-[0-9]+", line):
+        eid = line
+        idx = i + 1
+        break
+fields = {}
+kv = lines[idx:]
+for i in range(0, len(kv) - 1, 2):
+    fields[kv[i]] = kv[i + 1]
+key = load_key(env_path, key_file)
+mac_ok = verify_mac(key, stream, fields)
+out = [
+    eid,
+    "1" if mac_ok else "0",
+    fields.get("is_callback", ""),
+    fields.get("text", ""),
+    fields.get("operator_id", ""),
+    fields.get("chat_id", ""),
+    fields.get("callback_message_id", ""),
+]
+print("\t".join(x.replace("\t", " ").replace("\n", " ") for x in out))
+' "$STREAM" "$COMMS_ENV" "$COMMS_SIGNING_KEY" <<< "$RAW")
+        IFS=$'\t' read -r EID mac_ok is_cb txt op chat cmid <<< "$PARSED"
         HANDLED=false
         if [[ "$is_cb" == "true" && "$txt" == grant:* ]]; then
             action="${txt#grant:}"; action="${action%%:*}"
             rid="${txt##*:}"
-            if [[ ",${ADMINS}," != *",${op},"* ]]; then
+            if [[ "$mac_ok" != "1" ]]; then
+                log "REFUSED ${action} ${rid}: invalid or missing inbound_mac (unauthenticated stream write)"
+                HANDLED=true
+            elif [[ ",${ADMINS}," != *",${op},"* ]]; then
                 log "REFUSED ${action} ${rid}: operator ${op} is not in the admin allowlist"
                 HANDLED=true
             elif [[ "$action" != "approve" && "$action" != "deny" ]]; then
                 log "ignored callback with unknown action: ${txt}"
             else
-                log "operator ${op} pressed ${action} for ${rid}"
+                log "operator ${op} pressed ${action} for ${rid} (MAC verified)"
                 if [[ -n "$(decision_for "$rid")" ]]; then
                     log "already decided — clearing stale buttons"
                     tg_clear_buttons "$chat" "$cmid"

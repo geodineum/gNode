@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn an_onboarding_record_reads_with_its_shape() {
-        let raw = r#"{"site":"s","profile":"service","shape":"site","environment":"production","on":"aesir","declared_at":1,"declared_by":"onboard-service.sh@aesir"}"#;
+        let raw = r#"{"site":"s","profile":"service","shape":"site","environment":"production","on":"node-alpha","declared_at":1,"declared_by":"onboard-service.sh@node-alpha"}"#;
         let i: RegistrationIntent = serde_json::from_str(raw).unwrap();
         assert_eq!(expected_shape(&i), "3.1");
         let legacy: RegistrationIntent = serde_json::from_str(r#"{"site":"s","profile":"web","environment":"production"}"#).unwrap();
@@ -286,11 +286,11 @@ mod tests {
     fn drift_logs_at_warn() {
         let _ = log::set_logger(&LOGGER);
         log::set_max_level(log::LevelFilter::Trace);
-        report_drift(&Constellation::new("coursematch"), &intent("drift-probe-site", "web", "production"), "", "");
+        report_drift(&Constellation::new("acme"), &intent("drift-probe-site", "web", "production"), "", "");
         let got: Vec<_> = CAPTURED.lock().unwrap().iter().filter(|(_, m)| m.contains("drift-probe-site")).cloned().collect();
         assert_eq!(got.len(), 1, "{:?}", got);
         assert_eq!(got[0].0, log::Level::Warn);
-        assert!(got[0].1.contains("{coursematch}") && got[0].1.contains("<absent>"), "{}", got[0].1);
+        assert!(got[0].1.contains("{acme}") && got[0].1.contains("<absent>"), "{}", got[0].1);
     }
 
     #[test]
