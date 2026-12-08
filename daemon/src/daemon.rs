@@ -648,7 +648,7 @@ impl GNodeDaemon {
                         schemas_dir
                     )));
                 }
-                let count = geodineum_schema::publish_sync(
+                let count = crate::geodineum_schema::publish_sync(
                     &schemas_dir,
                     &mut conn,
                     &self.topology_namespace,
@@ -673,7 +673,7 @@ impl GNodeDaemon {
                         config_schema_path
                     )));
                 }
-                match geodineum_schema::publish_config_schema_sync(
+                match crate::geodineum_schema::publish_config_schema_sync(
                     std::path::Path::new(&config_schema_path),
                     &mut conn,
                 ) {
@@ -723,7 +723,7 @@ impl GNodeDaemon {
                                         skipped += 1;
                                         continue;
                                     }
-                                    match geodineum_schema::publish_config_schema_sync(
+                                    match crate::geodineum_schema::publish_config_schema_sync(
                                         &schema_path,
                                         &mut conn,
                                     ) {

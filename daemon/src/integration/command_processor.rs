@@ -59,18 +59,18 @@ fn parse_params_safely(s: &str) -> Result<Value, String> {
 // fast path.
 use std::sync::OnceLock;
 
-static UNIFIED_CONTRACT: OnceLock<Option<geodineum_schema::StreamContract>> = OnceLock::new();
+static UNIFIED_CONTRACT: OnceLock<Option<crate::geodineum_schema::StreamContract>> = OnceLock::new();
 
 /// Resolve the gNode schemas dir the same way daemon.rs:run() does — env var
 /// with a compile-time CARGO_MANIFEST_DIR fallback. Keeps the two sides in
 /// sync without a cross-module coupling.
-fn unified_command_contract() -> Option<&'static geodineum_schema::StreamContract> {
+fn unified_command_contract() -> Option<&'static crate::geodineum_schema::StreamContract> {
     UNIFIED_CONTRACT
         .get_or_init(|| {
             let schemas_dir = std::env::var("GNODE_SCHEMAS_DIR").unwrap_or_else(|_| {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../config/schemas").to_string()
             });
-            let contracts = geodineum_schema::load_contracts(std::path::Path::new(&schemas_dir));
+            let contracts = crate::geodineum_schema::load_contracts(std::path::Path::new(&schemas_dir));
             contracts
                 .into_iter()
                 .find(|c| c.name == "unified_command")
@@ -95,7 +95,7 @@ fn validate_pre_xadd(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let errors = geodineum_schema::validate(contract, &fields);
+    let errors = crate::geodineum_schema::validate(contract, &fields);
     if errors.is_empty() {
         return Ok(());
     }

@@ -1,10 +1,25 @@
 [package]
 name = "gnode-daemon"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
-authors = ["gCore Team"]
-description = "gNode - Geodineum Service Daemon for capability-based service discovery"
+rust-version = "1.89"
+authors = ["Niels Erik Toren", "Geodineum Team"]
+description = "gNode - Deterministic Geodineum service-mesh daemon with Horon Q64.64 stratified/Pareto orchestration and out-of-process Ed25519 extension supervision"
 license = "MIT OR Apache-2.0"
+readme = "../README.md"
+repository = "https://github.com/geodineum/gNode"
+homepage = "https://github.com/geodineum/gNode"
+keywords = ["service-mesh", "topology", "valkey", "horon", "daemon"]
+categories = ["network-programming", "web-programming", "concurrency"]
+include = [
+    "src/**",
+    "build.rs",
+    "config/**",
+    "functions/**",
+    "tests/**",
+    "Cargo.toml",
+    "Cargo.lock",
+]
 
 [features]
 # No Cargo features for extensions. ALL extensions
@@ -23,11 +38,11 @@ default = []
 g_math = "0.7.8"
 
 # Verifiable deterministic topology store + two-stage stratified shortfall / Pareto / Ed25519 checkpoints
-horon = { path = "../../horon", version = "0.19.0" }
+horon = "0.19.0"
 
-# Schema discovery: publishes config/schemas/*.yaml contracts to ValKey on startup
-# Vendored in-repo so clean clones build standalone without sibling repos.
-geodineum-schema = { path = "crates/geodineum-schema" }
+# Used by the inlined geodineum_schema module (contract publisher & validator)
+anyhow = "1.0"
+tracing = "0.1"
 
 # 0.26+ required the Value enum migration (Data→BulkString, Bulk→Array,
 # Status→SimpleString) — migrated in Commit 1.15.b.

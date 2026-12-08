@@ -86,6 +86,9 @@ pub mod registration_intent;
 // Sole entry point for ecosystem config; replaces dotenv calls.
 pub mod ecosystem_config;
 
+// Convention-over-configuration ValKey schema publisher & contract validator.
+pub mod geodineum_schema;
+
 // The daemon_script_integration module has been completely replaced by the integration module
 // The format_handler module has been moved into integration/command_processor.rs
 

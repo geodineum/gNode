@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog.
 
+## [0.2.1] — 2026-12-08
+
+### Packaging & Standalone Build
+
+- **Standalone crates.io release (`gnode-daemon = "0.2.1"`):** switched `horon` from sibling path dependency to published `horon = "0.19.0"` (and `horon-engine = "0.12.0"`), inlined `geodineum_schema` directly into `daemon/src/geodineum_schema.rs` (zero local path dependencies), declared MSRV `rust-version = "1.89"`, and configured the `Cargo.toml` packaging metadata & `include` allowlist (`157` files, `611 KiB` compressed).
+- **Single-repo CI:** simplified `.github/workflows/ci.yml` to a standalone `gNode` checkout with zero sibling checkouts required.
+
 ## [0.2.0] — 2026-12-08
 
 ### Security & Isolation

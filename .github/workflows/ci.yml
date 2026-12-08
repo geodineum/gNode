@@ -16,18 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: gNode
-
-      - uses: actions/checkout@v4
-        with:
-          repository: nierto/horon
-          path: horon
-
-      - uses: actions/checkout@v4
-        with:
-          repository: nierto/horon-engine
-          path: horon-engine
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,13 +28,12 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            gNode/daemon/target
-          key: ${{ runner.os }}-gnode-${{ hashFiles('gNode/daemon/Cargo.lock') }}
+            daemon/target
+          key: ${{ runner.os }}-gnode-${{ hashFiles('daemon/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-gnode-
 
       - name: Verify zero unsafe code in daemon/src
-        working-directory: gNode
         run: |
           if grep -rn '\bunsafe\s*{' daemon/src/; then
             echo "ERROR: unsafe block found in gNode daemon/src"
@@ -54,7 +41,6 @@ jobs:
           fi
 
       - name: Verify shell script syntax & ACL hardening
-        working-directory: gNode
         run: |
           bash -n scripts/acl-tiers.sh
           bash -n scripts/cli/grants.sh
@@ -62,21 +48,21 @@ jobs:
           grep -q 'geodineum-comms-inbound-v1' scripts/cli/grants.sh
 
       - name: Build isolated render & reference extension worker binaries
-        working-directory: gNode/daemon
+        working-directory: daemon
         run: cargo build --bin gnode-render-worker --bin gnode-ext-worker-ref
 
       - name: Clippy (-D warnings, all targets)
-        working-directory: gNode/daemon
+        working-directory: daemon
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run daemon library unit & security adversarial tests
-        working-directory: gNode/daemon
+        working-directory: daemon
         run: cargo test --lib
 
       - name: Run Horon mesh orchestrator integration tests
-        working-directory: gNode/daemon
+        working-directory: daemon
         run: cargo test --test horon_mesh_orchestrator
 
       - name: Run out-of-process extension supervisor isolation tests
-        working-directory: gNode/daemon
+        working-directory: daemon
         run: cargo test --test ext_supervisor_isolation

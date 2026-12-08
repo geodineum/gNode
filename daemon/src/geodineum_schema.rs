@@ -720,39 +720,70 @@ mod tests {
     use std::collections::HashMap;
     use std::path::Path;
 
+    const SAMPLE_CONTRACT_YAML: &str = r#"
+contract:
+  name: outbound_alert
+  component: geodineum_comms
+  version: "1.0.0"
+  stability: stable
+  stream: "{site}:gnode:comms:{env}"
+  consumer_group: comms-dispatcher
+  purpose: "Outbound notification alert"
+  fields:
+    - name: id
+      type: string
+      required: true
+      description: "Unique message id"
+      example: "msg-001"
+    - name: type
+      type: string
+      required: true
+      values: "alert|digest|system"
+      description: "Notification type"
+      example: "alert"
+    - name: content
+      type: json
+      required: true
+      description: "JSON payload"
+      example: '{"subject":"hi","body":"hello"}'
+    - name: priority
+      type: integer
+      required: false
+      description: "Priority 1..5"
+      example: "2"
+  xadd_example: "XADD {site}:gnode:comms:production * id msg-001 type alert content '{}'"
+"#;
+
+    fn sample_alert_contract() -> StreamContract {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("outbound.yaml"), SAMPLE_CONTRACT_YAML).unwrap();
+        let contracts = load_contracts(dir.path());
+        assert_eq!(contracts.len(), 1);
+        contracts.into_iter().next().unwrap()
+    }
+
     #[test]
-    fn load_comms_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 3, "Expected 3 COMMS contracts");
-
-        let names: Vec<&str> = contracts.iter().map(|c| c.name.as_str()).collect();
-        assert!(names.contains(&"outbound_alert"));
-        assert!(names.contains(&"inbound_command"));
-        assert!(names.contains(&"workflow_dispatch"));
-
-        // Check outbound_alert structure
-        let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
+    fn load_sample_contracts_parses_yaml() {
+        let alert = sample_alert_contract();
+        assert_eq!(alert.name, "outbound_alert");
         assert_eq!(alert.component, "geodineum_comms");
         assert_eq!(alert.version, "1.0.0");
         assert_eq!(alert.stability, "stable");
-        assert!(alert.consumer_group.is_some());
-        assert!(alert.fields.len() >= 5);
+        assert_eq!(alert.consumer_group.as_deref(), Some("comms-dispatcher"));
+        assert_eq!(alert.fields.len(), 4);
 
-        // Check field types parsed correctly
         let id_field = alert.fields.iter().find(|f| f.name == "id").unwrap();
         assert_eq!(id_field.field_type, "string");
         assert!(id_field.required);
     }
 
     #[test]
-    fn load_gnode_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../gNode/config/schemas");
+    fn load_gnode_contracts_when_present() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../config/schemas");
+        if !dir.is_dir() {
+            return;
+        }
         let contracts = load_contracts(&dir);
-
         assert_eq!(contracts.len(), 3, "Expected 3 gNode contracts");
 
         let names: Vec<&str> = contracts.iter().map(|c| c.name.as_str()).collect();
@@ -762,50 +793,28 @@ mod tests {
     }
 
     #[test]
-    fn load_gcore_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../gCore/config/schemas/contracts");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 2, "Expected 2 gCore contracts");
-    }
-
-    #[test]
-    fn load_bak_contracts() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-BAK/config/schemas");
-        let contracts = load_contracts(&dir);
-
-        assert_eq!(contracts.len(), 1, "Expected 1 BAK contract");
-        assert_eq!(contracts[0].name, "backup_event");
-    }
-
-    #[test]
     fn validate_valid_message() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
-        let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
+        let alert = sample_alert_contract();
 
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), "test-001".to_string());
         fields.insert("type".to_string(), "alert".to_string());
         fields.insert("content".to_string(), r#"{"subject":"test","body":"hi"}"#.to_string());
 
-        let errors = validate(alert, &fields);
-        assert!(errors.is_empty(), "Valid message should have no errors: {:?}",
-            errors.iter().map(|e| format!("{}", e)).collect::<Vec<_>>());
+        let errors = validate(&alert, &fields);
+        assert!(
+            errors.is_empty(),
+            "Valid message should have no errors: {:?}",
+            errors.iter().map(|e| format!("{}", e)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn validate_missing_required() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
-        let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
+        let alert = sample_alert_contract();
 
-        let fields = HashMap::new(); // empty — missing id, type, content
-        let errors = validate(alert, &fields);
+        let fields = HashMap::new();
+        let errors = validate(&alert, &fields);
 
         let missing: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert!(missing.contains(&"id"), "Should flag missing 'id'");
@@ -815,18 +824,15 @@ mod tests {
 
     #[test]
     fn validate_bad_type() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
-        let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
+        let alert = sample_alert_contract();
 
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), "test".to_string());
         fields.insert("type".to_string(), "alert".to_string());
-        fields.insert("content".to_string(), "not json".to_string()); // bad JSON
-        fields.insert("priority".to_string(), "abc".to_string()); // bad integer
+        fields.insert("content".to_string(), "not json".to_string());
+        fields.insert("priority".to_string(), "abc".to_string());
 
-        let errors = validate(alert, &fields);
+        let errors = validate(&alert, &fields);
         let error_fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert!(error_fields.contains(&"content"), "Should flag bad JSON");
         assert!(error_fields.contains(&"priority"), "Should flag bad integer");
@@ -834,37 +840,28 @@ mod tests {
 
     #[test]
     fn validate_bad_enum() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
-        let alert = contracts.iter().find(|c| c.name == "outbound_alert").unwrap();
+        let alert = sample_alert_contract();
 
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), "test".to_string());
-        fields.insert("type".to_string(), "INVALID_TYPE".to_string()); // bad enum
+        fields.insert("type".to_string(), "INVALID_TYPE".to_string());
         fields.insert("content".to_string(), r#"{"s":"x"}"#.to_string());
 
-        let errors = validate(alert, &fields);
+        let errors = validate(&alert, &fields);
         let error_fields: Vec<&str> = errors.iter().map(|e| e.field.as_str()).collect();
         assert!(error_fields.contains(&"type"), "Should flag bad enum value");
     }
 
     #[test]
     fn contracts_serialize_to_json() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../Geodineum-COMMS/config/schemas");
-        let contracts = load_contracts(&dir);
+        let contract = sample_alert_contract();
+        let json = serde_json::to_string(&contract).expect("Should serialize to JSON");
+        assert!(json.contains(&contract.name));
+        assert!(json.contains(&contract.component));
 
-        for contract in &contracts {
-            let json = serde_json::to_string(contract).expect("Should serialize to JSON");
-            assert!(json.contains(&contract.name));
-            assert!(json.contains(&contract.component));
-
-            // Round-trip: deserialize back
-            let rt: StreamContract = serde_json::from_str(&json).expect("Should round-trip");
-            assert_eq!(rt.name, contract.name);
-            assert_eq!(rt.fields.len(), contract.fields.len());
-        }
+        let rt: StreamContract = serde_json::from_str(&json).expect("Should round-trip");
+        assert_eq!(rt.name, contract.name);
+        assert_eq!(rt.fields.len(), contract.fields.len());
     }
 
     // ----- config_schema surface (Commit 0.5) -----

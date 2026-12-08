@@ -941,18 +941,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "geodineum-schema"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "redis",
- "serde",
- "serde_json",
- "serde_yaml",
- "tracing",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1013,8 +1001,9 @@ dependencies = [
 
 [[package]]
 name = "gnode-daemon"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "anyhow",
  "base64 0.13.1",
  "bincode",
  "chrono",
@@ -1024,7 +1013,6 @@ dependencies = [
  "flate2",
  "futures",
  "g_math",
- "geodineum-schema",
  "hex",
  "horon",
  "jsonschema",
@@ -1052,6 +1040,7 @@ dependencies = [
  "thiserror",
  "thread-id",
  "tokio",
+ "tracing",
  "urlencoding",
 ]
 
@@ -1131,6 +1120,8 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "horon"
 version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec760f8f817e4f3114349ae98eb8e451da1096657054338534fa94ac6d443067"
 dependencies = [
  "crc32fast",
  "ed25519-dalek",
@@ -1145,6 +1136,8 @@ dependencies = [
 [[package]]
 name = "horon-engine"
 version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cb86c23240e2fd2c926418fdaa9269149cd9e36d29752b3be37de386b67d7cc"
 dependencies = [
  "dashmap",
  "g_math",
