@@ -163,34 +163,50 @@ server.register_function{
 
         local site_id = args[1]
         local operation = args[2]
-        local limit = tonumber(args[3] or 1000)  -- Default 1000
-        local window = tonumber(args[4] or 60)   -- Default 60 seconds
-        
+        local limit = math.floor(tonumber(args[3] or 1000) or 1000)  -- Default 1000
+        local window = math.floor(tonumber(args[4] or 60) or 60)     -- Default 60 seconds
+        if limit < 1 then
+            return server.error_reply("Limit must be >= 1")
+        end
+        if window < 1 then
+            return server.error_reply("Window must be >= 1")
+        end
+
         -- Track operation timing
-        local start_time = server.call('TIME')[1]
+        local start_time = tonumber(server.call('TIME')[1])
         local now = start_time
-        
+
         -- Build rate limit key in site's slot
         local rate_key = '{' .. site_id .. '}:ratelimit:' .. operation
-        
+        local meta_key = rate_key .. ':meta'
+
         -- Get current counter
         local current = tonumber(server.call('GET', rate_key)) or 0
-        
+
         -- Track metrics
         track_metric(site_id, 'ratelimit_checks', 1)
 
         -- Check if rate limited
         if current >= limit then
             -- Check if window has passed
-            local window_start = tonumber(server.call('HGET', rate_key .. ':meta', 'window_start')) or 0
+            local window_start = tonumber(server.call('HGET', meta_key, 'window_start')) or 0
             if now - window_start >= window then
-                -- Reset window
-                server.call('SET', rate_key, 1)
-                server.call('HSET', rate_key .. ':meta', 'window_start', now)
+                -- Reset window with explicit TTL on both counter and metadata
+                server.call('SET', rate_key, 1, 'EX', window)
+                server.call('HSET', meta_key, 'window_start', now)
+                server.call('EXPIRE', meta_key, window)
                 track_metric(site_id, 'ratelimit_resets', 1)
                 -- Allowed after reset
                 return 1
             else
+                -- Heal any legacy persistent key (TTL == -1) so it cannot stick forever
+                local rem = math.max(1, window - (now - window_start))
+                if server.call('TTL', rate_key) == -1 then
+                    server.call('EXPIRE', rate_key, rem)
+                end
+                if server.call('TTL', meta_key) == -1 then
+                    server.call('EXPIRE', meta_key, rem)
+                end
                 -- Rate limit exceeded
                 track_metric(site_id, 'ratelimit_exceeded', 1)
                 return 0
@@ -199,10 +215,11 @@ server.register_function{
             -- Increment counter
             server.call('INCR', rate_key)
 
-            -- Set expiration and window start if new
-            if current == 0 then
+            -- Set expiration and window start if new (or heal missing TTL)
+            if current == 0 or server.call('TTL', rate_key) == -1 then
                 server.call('EXPIRE', rate_key, window)
-                server.call('HSET', rate_key .. ':meta', 'window_start', now)
+                server.call('HSET', meta_key, 'window_start', now)
+                server.call('EXPIRE', meta_key, window)
             end
         end
 
