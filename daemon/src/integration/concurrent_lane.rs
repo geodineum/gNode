@@ -73,6 +73,47 @@ async fn invalidate_shared_conn() {
     }
 }
 
+async fn refresh_shared_conn(client: &Client) -> redis::RedisResult<MultiplexedConnection> {
+    invalidate_shared_conn().await;
+    acquire_shared_conn(client).await
+}
+
+fn is_transient_conn_error(e: &redis::RedisError) -> bool {
+    e.is_io_error()
+        || e.is_connection_dropped()
+        || e.is_connection_refusal()
+        || e.to_string().to_ascii_lowercase().contains("broken pipe")
+}
+
+/// Run an async Redis write closure on `conn`; if it fails with a broken/dropped
+/// socket (e.g. idle ValKey TCP close), run `reconnect` once and retry the write
+/// on the fresh connection. Kept generic so unit tests can pin retry semantics
+/// without requiring a live ValKey socket.
+async fn write_with_single_retry<C, T, E, F, Fut, R, RFut>(
+    conn: &mut C,
+    mut write_fn: F,
+    mut reconnect_fn: R,
+    should_retry: impl Fn(&E) -> bool,
+) -> Result<(T, bool), E>
+where
+    C: Clone,
+    F: FnMut(C) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    R: FnMut() -> RFut,
+    RFut: Future<Output = Result<C, E>>,
+{
+    match write_fn(conn.clone()).await {
+        Ok(val) => Ok((val, false)),
+        Err(first_err) if should_retry(&first_err) => {
+            let fresh = reconnect_fn().await?;
+            let val = write_fn(fresh.clone()).await?;
+            *conn = fresh;
+            Ok((val, true))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Initialize the Concurrent-lane runtime + client. Call ONCE at daemon
 /// startup, before any consumer worker spawns.
 ///
@@ -212,7 +253,14 @@ pub async fn dispatch(
         started.elapsed().as_millis() as u64,
         result.status != "error",
     ) {
-        let _: redis::RedisResult<String> = obs.query_async(&mut conn).await;
+        if let Err(e) = obs.query_async::<String>(&mut conn).await {
+            if is_transient_conn_error(&e) {
+                if let Ok(fresh) = refresh_shared_conn(client).await {
+                    conn = fresh;
+                    let _: redis::RedisResult<String> = obs.query_async(&mut conn).await;
+                }
+            }
+        }
     }
 
     let response = result.to_response(&command.id);
@@ -233,16 +281,36 @@ pub async fn dispatch(
             command.site_id.as_str()
         };
 
-        let write_result: redis::RedisResult<Option<String>> = write.query_async(&mut conn).await;
+        let write_result: redis::RedisResult<(Option<String>, bool)> = write_with_single_retry(
+            &mut conn,
+            |mut c| {
+                let cmd = write.clone();
+                async move { cmd.query_async(&mut c).await }
+            },
+            || refresh_shared_conn(client),
+            |_| true,
+        )
+        .await;
 
-        if let Err(e) = write_result {
-            invalidate_shared_conn().await;
-            error!(
-                "[concurrent_lane] failed to write response to {}: {}",
-                response_key, e
-            );
-        } else if debug_mode {
-            debug!("[concurrent_lane] response written to {}", response_key);
+        match write_result {
+            Ok((_, true)) => {
+                warn!(
+                    "[concurrent_lane] reconnected stale ValKey socket and wrote response to {}",
+                    response_key
+                );
+            }
+            Ok((_, false)) => {
+                if debug_mode {
+                    debug!("[concurrent_lane] response written to {}", response_key);
+                }
+            }
+            Err(e) => {
+                invalidate_shared_conn().await;
+                error!(
+                    "[concurrent_lane] failed to write response to {} (after reconnect retry): {}",
+                    response_key, e
+                );
+            }
         }
 
         // Durable channel: a signed receipt beside the ephemeral reply
@@ -265,6 +333,18 @@ pub async fn dispatch(
             {
                 Ok(id) => crate::integration::receipt::log_first_emission(
                     &crate::integration::receipt::receipt_stream_key(key_site, &env), &id),
+                Err(e) if is_transient_conn_error(&e) => {
+                    if let Ok(fresh) = refresh_shared_conn(client).await {
+                        conn = fresh;
+                        match crate::integration::receipt::emit_receipt_async(&mut conn, &receipt, &env, now).await {
+                            Ok(id) => crate::integration::receipt::log_first_emission(
+                                &crate::integration::receipt::receipt_stream_key(key_site, &env), &id),
+                            Err(e2) => warn!("[concurrent_lane] receipt emit failed for {} after reconnect: {}", request_id, e2),
+                        }
+                    } else {
+                        warn!("[concurrent_lane] receipt emit failed for {}: {}", request_id, e);
+                    }
+                }
                 Err(e) => warn!("[concurrent_lane] receipt emit failed for {}: {}", request_id, e),
             }
         }
@@ -275,5 +355,72 @@ pub async fn dispatch(
                 command.command
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_retries_once_after_broken_pipe_and_replaces_connection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut conn = "stale-socket";
+            let mut reconnects = 0usize;
+
+            let res = write_with_single_retry(
+                &mut conn,
+                |cur| async move {
+                    if cur == "stale-socket" {
+                        Err("broken pipe")
+                    } else {
+                        Ok("OK")
+                    }
+                },
+                || {
+                    reconnects += 1;
+                    async { Ok("fresh-socket") }
+                },
+                |e| *e == "broken pipe",
+            )
+            .await;
+
+            assert_eq!(res, Ok(("OK", true)));
+            assert_eq!(reconnects, 1);
+            assert_eq!(conn, "fresh-socket");
+        });
+    }
+
+    #[test]
+    fn write_does_not_reconnect_when_first_attempt_succeeds() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut conn = "healthy-socket";
+            let mut reconnects = 0usize;
+
+            let res = write_with_single_retry(
+                &mut conn,
+                |_| async { Ok::<_, &str>("OK") },
+                || {
+                    reconnects += 1;
+                    async { Ok("fresh-socket") }
+                },
+                |_| true,
+            )
+            .await;
+
+            assert_eq!(res, Ok(("OK", false)));
+            assert_eq!(reconnects, 0);
+            assert_eq!(conn, "healthy-socket");
+        });
     }
 }
