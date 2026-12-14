@@ -128,16 +128,43 @@ if [[ -z "${GNODE_EXT_DIR:-}" ]]; then
     fi
 fi
 
-# Single unified build. Extension discovery via GNODE_EXT_DIR;
-# no Cargo feature flags for extensions.
+# Single unified build. Extension discovery via GNODE_EXT_DIR.
+#
+# CMS transition safety guard: base gNode no longer pulls tera/lightningcss/
+# minifier by default (gNode-CMS now ships as an isolated out-of-process
+# gnode-ext-ipc-v1 worker binary). While a host still has legacy in-process
+# gNode-CMS under GNODE_EXT_DIR and has NOT yet switched to the signed v2
+# out-of-process worker (`GNODE_CMS_OUT_OF_PROCESS=1` or a worker binary
+# present under GNODE_EXT_WORKER_DIR), automatically enable the opt-in
+# `legacy-inprocess-cms` feature so geodeploy rebuilds never silently drop live
+# CMS handlers (`template_fragment`, `asset_*`).
+CARGO_EXTRA_ARGS=()
+_worker_dir="${GNODE_EXT_WORKER_DIR:-/usr/local/lib/geodineum/ext-workers}"
+_has_legacy_cms=false
 if [[ -n "${GNODE_EXT_DIR:-}" ]] && [[ -d "${GNODE_EXT_DIR}" ]]; then
-    echo "Building gNode daemon (extensions: scanning ${GNODE_EXT_DIR}/)..."
+    for _ext_yaml in "${GNODE_EXT_DIR}"/*/extension.yaml; do
+        [[ -f "$_ext_yaml" ]] || continue
+        if grep -Eq '^[[:space:]]*name:[[:space:]]*cms[[:space:]]*$' "$_ext_yaml"; then
+            _has_legacy_cms=true
+            break
+        fi
+    done
+fi
+
+if [[ "$_has_legacy_cms" == "true" ]] \
+    && [[ "${GNODE_CMS_OUT_OF_PROCESS:-0}" != "1" ]] \
+    && [[ "${GNODE_CMS_OUT_OF_PROCESS:-false}" != "true" ]] \
+    && [[ ! -x "${_worker_dir}/gnode-cms-worker" ]]; then
+    CARGO_EXTRA_ARGS+=(--features legacy-inprocess-cms)
+    echo "Building gNode daemon (extensions: ${GNODE_EXT_DIR}/ + legacy-inprocess-cms transition bridge)..."
+elif [[ -n "${GNODE_EXT_DIR:-}" ]] && [[ -d "${GNODE_EXT_DIR}" ]]; then
+    echo "Building gNode daemon (extensions: scanning ${GNODE_EXT_DIR}/; lean base without in-process CMS)..."
 else
     echo "Building gNode daemon (no extensions — GNODE_EXT_DIR unset or absent)..."
 fi
 
 cd "$DAEMON_DIR"
-cargo build --release
+cargo build --release "${CARGO_EXTRA_ARGS[@]}"
 
 echo "gNode daemon built successfully!"
 echo "Binary: $BINARY"
