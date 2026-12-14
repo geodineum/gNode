@@ -453,3 +453,112 @@ fn oneshot_mode_and_circuit_breaker_prevent_crash_loop_dos() {
         );
     }
 }
+
+#[test]
+fn pq_hybrid_extension_verification_and_standalone_cms_worker_out_of_process() {
+    use gnode::ext_verify::{sign_worker_extension, sign_worker_extension_pq, verify_worker_extension_hybrid};
+    use gnode::pq_crypto::mldsa65_generate;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ed_seed = [0x91u8; 32];
+    let ed_pk = SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes();
+    let (pq_seed, pq_pk) = mldsa65_generate();
+
+    // 1. Verify hybrid Ed25519 + ML-DSA-65 signing & tamper rejection on a v2 worker extension
+    let ext_dir = build_signed_ext(
+        tmp.path(),
+        "pq_verified_ext",
+        "persistent",
+        &["ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 500\n",
+        &ed_seed,
+    );
+    // Missing extension.pq.sig must fail closed
+    assert!(verify_worker_extension_hybrid(&ext_dir, &ed_pk, &pq_pk).is_err());
+
+    let pq_sig = sign_worker_extension_pq(&ext_dir, &pq_seed).unwrap();
+    std::fs::write(ext_dir.join("extension.pq.sig"), &pq_sig).unwrap();
+    let verified = verify_worker_extension_hybrid(&ext_dir, &ed_pk, &pq_pk).unwrap();
+    assert_eq!(verified.name, "pq_verified_ext");
+
+    // Tampering 1 byte of PQ sig must fail closed
+    let mut bad_pq = pq_sig.clone();
+    bad_pq[42] ^= 0xFF;
+    std::fs::write(ext_dir.join("extension.pq.sig"), &bad_pq).unwrap();
+    assert!(verify_worker_extension_hybrid(&ext_dir, &ed_pk, &pq_pk).is_err());
+
+    // 2. If standalone gnode-cms-worker release binary is built in sibling pro/gNode/gNode-CMS/worker,
+    //    load & run Tera rendering + format detection strictly out-of-process from Tera-free gNode!
+    let cms_bin = std::path::Path::new("/home/august/gh/pro/gNode/gNode-CMS/worker/target/release/gnode-cms-worker");
+    if cms_bin.is_file() {
+        let cms_dir = tmp.path().join("cms_standalone");
+        std::fs::create_dir_all(cms_dir.join("bin")).unwrap();
+        let dst_bin = cms_dir.join("bin/gnode-cms-worker");
+        std::fs::copy(cms_bin, &dst_bin).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = r#"format_version: 2
+name: cms_standalone
+version: "2.0.0"
+description: "Standalone out-of-process Tera + CSS/JS CMS worker"
+worker_binary: bin/gnode-cms-worker
+worker_mode: persistent
+enabled: true
+commands:
+  - render_string
+  - detect_format
+  - convert_format
+limits:
+  max_memory_mb: 256
+  max_cpu_secs: 5
+  timeout_ms: 2000
+  max_output_bytes: 1048576
+"#;
+        std::fs::write(cms_dir.join("extension.yaml"), manifest).unwrap();
+        let sig = sign_worker_extension(&cms_dir, &ed_seed).unwrap();
+        std::fs::write(cms_dir.join("extension.sig"), sig).unwrap();
+        let cms_pq = sign_worker_extension_pq(&cms_dir, &pq_seed).unwrap();
+        std::fs::write(cms_dir.join("extension.pq.sig"), cms_pq).unwrap();
+
+        assert!(verify_worker_extension_hybrid(&cms_dir, &ed_pk, &pq_pk).is_ok());
+
+        let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage_cms"), ed_pk).unwrap();
+        sup.load_extension_dir(&cms_dir, &HashSet::new()).unwrap();
+
+        // Tera render_string runs strictly out-of-process with autoescape
+        let rendered = sup
+            .dispatch(
+                &make_cmd(
+                    "cms1",
+                    "render_string",
+                    "site_a",
+                    json!({
+                        "template": "Hello {{ name }}!",
+                        "variables": { "name": "<Geodineum>" }
+                    }),
+                ),
+                "site_a",
+            )
+            .unwrap();
+        assert_eq!(rendered.status, "ok", "render_string failed: {:?}", rendered.error);
+        let html = rendered.result.as_ref().unwrap()["html"].as_str().unwrap();
+        assert!(html.contains("&lt;Geodineum&gt;"), "autoescape expected, got: {}", html);
+
+        // get_env must be blocked inside standalone worker
+        let blocked = sup
+            .dispatch(
+                &make_cmd(
+                    "cms2",
+                    "render_string",
+                    "site_a",
+                    json!({ "template": "{{ get_env(name='PATH') }}" }),
+                ),
+                "site_a",
+            )
+            .unwrap();
+        assert_ne!(blocked.status, "ok", "get_env must be refused inside CMS worker");
+    }
+}

@@ -257,6 +257,16 @@ fn verify_and_stage(
         return Ok(None);
     }
 
+    // Decoupled CMS: base gNode excludes tera/lightningcss/minifier by default and
+    // runs gNode-CMS as a standalone out-of-process gnode-ext-ipc-v1 worker binary.
+    // Pass `--features legacy-inprocess-cms` only if legacy in-process staging is needed.
+    if manifest.name == "cms" && env::var("CARGO_FEATURE_LEGACY_INPROCESS_CMS").is_err() {
+        println!(
+            "cargo:warning=verified extension 'cms' (skipped in-process staging; run standalone gnode-cms-worker via GNODE_EXT_WORKER_DIR or build with --features legacy-inprocess-cms)"
+        );
+        return Ok(None);
+    }
+
     let staging = out_dir.join(format!("{}_handlers", manifest.name));
     fs::create_dir_all(&staging).map_err(|e| format!("mkdir {}: {}", staging.display(), e))?;
 

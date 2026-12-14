@@ -56,6 +56,7 @@ impl CommandHandlerRegistry {
         super::handlers::direct_channel::register(&mut handlers, &mut async_handlers, &mut desc_vec);
         super::handlers::one_topology::register_commands(&mut handlers, &mut async_handlers, &mut desc_vec);
         super::handlers::horon_mesh::register(&mut handlers, &mut async_handlers, &mut desc_vec);
+        super::handlers::custom_topology::register(&mut handlers, &mut async_handlers, &mut desc_vec);
 
         // CMS handlers (content/format/template/asset) and all
         // other extension handlers come via the signed-extension path

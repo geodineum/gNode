@@ -39,8 +39,10 @@ pub mod introspection;
 pub mod direct_channel;
 /// The registration and discovery commands on the one topology (SPEC §4, §13.3).
 pub mod one_topology;
-/// Native Horon 0.19.0 verifiable mesh orchestration (stratified, Pareto, checkpoints, what-if).
+/// Native Horon 0.20.1 verifiable mesh orchestration (stratified, Pareto, checkpoints, what-if).
 pub mod horon_mesh;
+/// Custom Spatial Horon Topologies (users, actions, logs-anomalies, ...).
+pub mod custom_topology;
 
 // CMS handlers (content/format/template/asset) come exclusively
 // via the signed-extension pipeline now. They were previously inlined

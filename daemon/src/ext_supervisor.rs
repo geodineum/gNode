@@ -339,7 +339,12 @@ impl SupervisedExtension {
         })
     }
 
-    fn execute(&self, command: &Command, site_id: &str) -> CommandResult {
+    fn execute(
+        &self,
+        command: &Command,
+        site_id: &str,
+        conn: Option<&mut redis::Connection>,
+    ) -> CommandResult {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         if let Err(msg) = self.check_circuit() {
             self.requests_failed.fetch_add(1, Ordering::Relaxed);
@@ -363,8 +368,11 @@ impl SupervisedExtension {
         };
         frame.push(b'\n');
 
+        let mut conn_opt = conn;
         let run = || match self.mode {
-            WorkerMode::Persistent => self.execute_persistent(&frame, &command.id),
+            WorkerMode::Persistent => {
+                self.execute_persistent(&frame, &command.id, site_id, conn_opt.as_deref_mut())
+            }
             WorkerMode::Oneshot => self.execute_oneshot(frame, &command.id),
         };
 
@@ -376,7 +384,15 @@ impl SupervisedExtension {
         }
     }
 
-    fn execute_persistent(&self, frame: &[u8], expected_id: &str) -> CommandResult {
+    fn execute_persistent(
+        &self,
+        frame: &[u8],
+        expected_id: &str,
+        site_id: &str,
+        mut conn: Option<&mut redis::Connection>,
+    ) -> CommandResult {
+        const MAX_HOST_RPCS_PER_REQUEST: usize = 16;
+
         let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let need_spawn = match guard.as_mut() {
             Some(w) => matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)),
@@ -408,36 +424,92 @@ impl SupervisedExtension {
             ));
         }
 
-        let timeout = Duration::from_millis(self.limits.timeout_ms);
-        match worker.resp_rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => self.decode_ipc_response(&line, expected_id),
-            Ok(Err(limit_err)) => {
-                if let Some(bad) = guard.take() {
-                    bad.kill_and_reap();
-                }
-                self.record_fault(false);
-                CommandResult::error(format!("extension '{}': {}", self.name, limit_err))
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let deadline = Instant::now() + Duration::from_millis(self.limits.timeout_ms);
+        let mut rpc_count = 0usize;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 if let Some(hung) = guard.take() {
                     hung.kill_and_reap();
                 }
                 self.record_fault(true);
-                CommandResult::error(format!(
+                return CommandResult::error(format!(
                     "extension '{}' exceeded {}ms execution timeout (worker terminated)",
                     self.name, self.limits.timeout_ms
-                ))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(crashed) = guard.take() {
-                    crashed.kill_and_reap();
+                ));
+            };
+
+            let line = match worker.resp_rx.recv_timeout(remaining) {
+                Ok(Ok(line)) => line,
+                Ok(Err(limit_err)) => {
+                    if let Some(bad) = guard.take() {
+                        bad.kill_and_reap();
+                    }
+                    self.record_fault(false);
+                    return CommandResult::error(format!("extension '{}': {}", self.name, limit_err));
                 }
-                self.record_fault(false);
-                CommandResult::error(format!(
-                    "extension '{}' worker crashed or exceeded kernel memory/CPU limits (isolated)",
-                    self.name
-                ))
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(hung) = guard.take() {
+                        hung.kill_and_reap();
+                    }
+                    self.record_fault(true);
+                    return CommandResult::error(format!(
+                        "extension '{}' exceeded {}ms execution timeout (worker terminated)",
+                        self.name, self.limits.timeout_ms
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(crashed) = guard.take() {
+                        crashed.kill_and_reap();
+                    }
+                    self.record_fault(false);
+                    return CommandResult::error(format!(
+                        "extension '{}' worker crashed or exceeded kernel memory/CPU limits (isolated)",
+                        self.name
+                    ));
+                }
+            };
+
+            // Check for bidirectional host-mediated ValKey RPC (`{"rpc":"valkey_fcall",...}`).
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                if val.get("rpc").and_then(Value::as_str) == Some("valkey_fcall") {
+                    rpc_count += 1;
+                    if rpc_count > MAX_HOST_RPCS_PER_REQUEST {
+                        if let Some(bad) = guard.take() {
+                            bad.kill_and_reap();
+                        }
+                        self.record_fault(false);
+                        return CommandResult::error(format!(
+                            "extension '{}' exceeded max {} host ValKey RPCs per request",
+                            self.name, MAX_HOST_RPCS_PER_REQUEST
+                        ));
+                    }
+                    let reply = execute_host_valkey_fcall(&val, site_id, conn.as_deref_mut());
+                    let mut reply_bytes = match serde_json::to_vec(&reply) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return CommandResult::error(format!("encode rpc reply: {}", e));
+                        }
+                    };
+                    reply_bytes.push(b'\n');
+                    if let Err(e) = worker
+                        .stdin
+                        .write_all(&reply_bytes)
+                        .and_then(|()| worker.stdin.flush())
+                    {
+                        if let Some(dead) = guard.take() {
+                            dead.kill_and_reap();
+                        }
+                        self.record_fault(false);
+                        return CommandResult::error(format!(
+                            "extension '{}' worker RPC write failed: {}",
+                            self.name, e
+                        ));
+                    }
+                    continue;
+                }
             }
+
+            return self.decode_ipc_response(&line, expected_id);
         }
     }
 
@@ -878,13 +950,24 @@ impl ExtensionSupervisor {
         Ok(expanded_tokens)
     }
 
-    /// Dispatch a command to the owning out-of-process supervised worker.
+    /// Dispatch a command to the owning out-of-process supervised worker (without ValKey RPC).
     pub fn dispatch(&self, command: &Command, site_id: &str) -> Option<CommandResult> {
+        self.dispatch_with_conn(command, None, site_id)
+    }
+
+    /// Dispatch a command to the owning out-of-process supervised worker with
+    /// optional host-mediated site-scoped ValKey RPC (`valkey_fcall`).
+    pub fn dispatch_with_conn(
+        &self,
+        command: &Command,
+        conn: Option<&mut redis::Connection>,
+        site_id: &str,
+    ) -> Option<CommandResult> {
         let ext = {
             let cmap = self.command_map.read().unwrap_or_else(|e| e.into_inner());
             cmap.get(&command.command).cloned()
         }?;
-        Some(ext.execute(command, site_id))
+        Some(ext.execute(command, site_id, conn))
     }
 
     /// Return all registered supervised command tokens.
@@ -957,18 +1040,141 @@ pub fn discover_from_env(reserved_commands: &HashSet<String>) -> Vec<String> {
 /// for every verified out-of-process extension command.
 pub fn dispatch_supervised_command(
     command: &Command,
-    _conn: &mut redis::Connection,
+    conn: &mut redis::Connection,
     site_id: &str,
     _debug_mode: bool,
 ) -> CommandResult {
     global_supervisor()
-        .dispatch(command, site_id)
+        .dispatch_with_conn(command, Some(conn), site_id)
         .unwrap_or_else(|| {
             CommandResult::error(format!(
                 "supervised extension command '{}' is not registered",
                 command.command
             ))
         })
+}
+
+/// Strict allowlist of ValKey Lua functions an out-of-process worker may invoke
+/// through host-mediated RPC (`valkey_fcall`). Never permits admin/ACL/topology writes.
+fn is_allowed_worker_fcall(func: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "GNODE_ASSET_",
+        "GNODE_CACHE_",
+        "GNODE_CORE_",
+        "GNODE_HASH_",
+        "GNODE_CONTENT_",
+    ];
+    PREFIXES.iter().any(|p| func.starts_with(p))
+        && func
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn redis_value_to_json(v: redis::Value) -> Value {
+    match v {
+        redis::Value::Nil => Value::Null,
+        redis::Value::Int(i) => json!(i),
+        redis::Value::Double(d) => json!(d),
+        redis::Value::Boolean(b) => json!(b),
+        redis::Value::SimpleString(s) => Value::String(s),
+        redis::Value::BulkString(bytes) => Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+        redis::Value::Array(items) => Value::Array(items.into_iter().map(redis_value_to_json).collect()),
+        redis::Value::Map(pairs) => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in pairs {
+                let ks = match redis_value_to_json(k) {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                m.insert(ks, redis_value_to_json(val));
+            }
+            Value::Object(m)
+        }
+        other => Value::String(format!("{:?}", other)),
+    }
+}
+
+/// Execute one host-mediated `valkey_fcall` on behalf of an isolated worker.
+/// Enforces function allowlist and tenant `{site_id}:` key-prefix isolation.
+fn execute_host_valkey_fcall(
+    req: &Value,
+    site_id: &str,
+    conn: Option<&mut redis::Connection>,
+) -> Value {
+    let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+    let fail = |msg: String| {
+        json!({
+            "rpc_reply": "valkey_fcall",
+            "id": id,
+            "ok": false,
+            "error": msg,
+        })
+    };
+    let Some(conn) = conn else {
+        return fail("ValKey connection unavailable for host RPC".into());
+    };
+    let Some(func) = req.get("function").and_then(Value::as_str) else {
+        return fail("missing 'function' in valkey_fcall RPC".into());
+    };
+    if !is_allowed_worker_fcall(func) {
+        return fail(format!(
+            "function '{}' is not allowlisted for out-of-process worker RPC",
+            func
+        ));
+    }
+    let read_only = req.get("read_only").and_then(Value::as_bool).unwrap_or(false);
+    let keys: Vec<String> = req
+        .get("keys")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let args: Vec<String> = req
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Enforce strict tenant keyspace prefix on all keys for non-operator callers
+    if !site_id.is_empty() && !crate::integration::handlers::introspection::is_operator_caller(site_id) {
+        let required_prefix = format!("{{{}}}:", site_id);
+        for k in &keys {
+            if !k.starts_with(&required_prefix) {
+                return fail(format!(
+                    "worker RPC key '{}' escapes tenant prefix '{}'",
+                    k, required_prefix
+                ));
+            }
+        }
+    }
+
+    let mut cmd = redis::cmd(if read_only { "FCALL_RO" } else { "FCALL" });
+    cmd.arg(func).arg(keys.len());
+    for k in &keys {
+        cmd.arg(k);
+    }
+    for a in &args {
+        cmd.arg(a);
+    }
+    match cmd.query::<redis::Value>(conn) {
+        Ok(val) => json!({
+            "rpc_reply": "valkey_fcall",
+            "id": id,
+            "ok": true,
+            "value": redis_value_to_json(val),
+        }),
+        Err(e) => fail(format!("ValKey {} failed: {}", func, e)),
+    }
 }
 
 /// Operator-only introspection handler (`extension_supervisor_status`).

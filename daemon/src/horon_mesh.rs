@@ -991,7 +991,7 @@ struct SyncWatermark {
     ro: u64,
 }
 
-/// Result of exporting a signed C2SP-style topology checkpoint.
+/// Result of exporting a signed C2SP-style topology checkpoint (Ed25519 + hybrid ML-DSA-65 PQ).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopologyCheckpointBundle {
     pub origin: String,
@@ -1004,6 +1004,40 @@ pub struct TopologyCheckpointBundle {
     pub note: String,
     pub fsck_status: String,
     pub path: String,
+    /// Post-quantum hybrid signature algorithm (`hybrid-ed25519-mldsa65`).
+    #[serde(default)]
+    pub pq_alg: String,
+    /// Hybrid public key (`ed25519_pk[32] || mldsa65_pk[1952]`, hex).
+    #[serde(default)]
+    pub pq_public_key_hex: String,
+    /// Hybrid signature over `note` + `sha256` (`ed25519_sig[64] || mldsa65_sig[3309]`, hex).
+    #[serde(default)]
+    pub pq_signature_hex: String,
+}
+
+impl TopologyCheckpointBundle {
+    /// Canonical transcript covered by the hybrid Ed25519 + ML-DSA-65 checkpoint signature.
+    pub fn pq_transcript(&self) -> Vec<u8> {
+        format!(
+            "gnode-checkpoint-pq-v1\norigin={}\nepoch={}\nnext_seq={}\nfile_bytes={}\nsha256={}\nnote={}",
+            self.origin, self.epoch, self.next_seq, self.file_bytes, self.sha256, self.note
+        )
+        .into_bytes()
+    }
+
+    /// Verify the post-quantum hybrid Ed25519 + ML-DSA-65 checkpoint signature.
+    pub fn verify_pq(&self) -> bool {
+        if self.pq_alg != crate::pq_crypto::ALG_HYBRID_ED25519_MLDSA65 {
+            return false;
+        }
+        let Ok(pk) = hex::decode(&self.pq_public_key_hex) else {
+            return false;
+        };
+        let Ok(sig) = hex::decode(&self.pq_signature_hex) else {
+            return false;
+        };
+        crate::pq_crypto::hybrid_verify(&pk, &self.pq_transcript(), &sig)
+    }
 }
 
 /// Persistent, crash-safe Horon `.htt` projection of `gNode`'s constellation topology.
@@ -1653,7 +1687,7 @@ impl HoronTopologyProjection {
         let x_sig = sign_full_ed25519(&self.signing_seed, &payload);
         let pub_hex = hex_encode(&self.public_key_bytes());
 
-        Ok(TopologyCheckpointBundle {
+        let mut bundle = TopologyCheckpointBundle {
             origin: cp.origin.clone(),
             epoch: cp.epoch,
             next_seq: cp.next_seq,
@@ -1664,7 +1698,20 @@ impl HoronTopologyProjection {
             note: cp.to_note(),
             fsck_status: "ok".to_string(),
             path: self.path.display().to_string(),
-        })
+            pq_alg: crate::pq_crypto::ALG_HYBRID_ED25519_MLDSA65.to_string(),
+            pq_public_key_hex: String::new(),
+            pq_signature_hex: String::new(),
+        };
+        let hybrid_seed = crate::pq_crypto::hybrid_seed_from_ed25519(
+            &self.signing_seed,
+            b"horon-checkpoint-mldsa65",
+        );
+        let hybrid_pk = crate::pq_crypto::hybrid_public_from_seed(&hybrid_seed);
+        let hybrid_sig = crate::pq_crypto::hybrid_sign(&hybrid_seed, &bundle.pq_transcript())?;
+        bundle.pq_public_key_hex = hex_encode(&hybrid_pk);
+        bundle.pq_signature_hex = hex_encode(&hybrid_sig);
+
+        Ok(bundle)
     }
 
     /// Speculative dry-run simulation: clones the live `topology.htt` into a temporary

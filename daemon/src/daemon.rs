@@ -1328,10 +1328,9 @@ impl GNodeDaemon {
             }
         }
 
-        // Spawn asset builder (manifest-driven bundle creation + compression — CMS extension)
-        // Reads manifests from {site_id}:asset:manifests, builds bundles for each.
-        // Falls back to face_mapping path for sites without manifests.
-        // Commit 1.5.b (GN-D2.04): JoinHandle captured into worker_handles.
+        // Spawn legacy in-process asset builder (compiled only with `--features legacy-inprocess-cms`;
+        // default base gNode runs standalone out-of-process `gnode-cms-worker`).
+        #[cfg(feature = "legacy-inprocess-cms")]
         {
             let asset_client = self.client.clone();
             let asset_debug = self.debug;

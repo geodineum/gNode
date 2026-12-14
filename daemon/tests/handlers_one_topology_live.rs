@@ -249,3 +249,127 @@ fn push_sync_persists_horon_cartridge_and_recovers_without_valkey() {
         None => std::env::remove_var("GNODE_HORON_DIR"),
     }
 }
+
+#[test]
+#[ignore]
+fn custom_spatial_topologies_live_valkey_lifecycle_and_pq_checkpoint() {
+    use gnode::daemon::Command;
+    use gnode::integration::handlers::custom_topology as ct;
+
+    let Some((client, _c)) = setup() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let prev_dir = std::env::var_os("GNODE_HORON_DIR");
+    std::env::set_var("GNODE_HORON_DIR", dir.path());
+
+    let mut conn = client.get_connection().unwrap();
+    let mk = |cmd: &str, p: serde_json::Value| Command {
+        id: "t1".into(),
+        command: cmd.into(),
+        parameters: p,
+        site_id: "geodineum".into(),
+        node_id: "aesir".into(),
+        timestamp: 1.0,
+    };
+
+    // 1. Create `actions` custom topology (operator)
+    let r = ct::handle_custom_topo_create(
+        &mk("custom_topo_create", json!({
+            "name": "actions",
+            "description": "Operational action risk/impact frontier",
+            "dimensions": [
+                { "name": "risk", "kind": "ordered", "values": { "low": 0.1, "high": 0.9 } },
+                { "name": "impact", "kind": "ordered" },
+                { "name": "kind", "kind": "categorical" }
+            ],
+            "retention_mode": "spatial"
+        })),
+        &mut conn,
+        "geodineum",
+        false,
+    );
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    let htt = dir.path().join("geodineum-topo-actions.htt");
+    assert!(htt.exists(), "custom_topo_create must create persistent .htt under GNODE_HORON_DIR");
+
+    // 2. Non-operator cannot create custom topology
+    let denied = ct::handle_custom_topo_create(
+        &mk("custom_topo_create", json!({ "name": "evil", "dimensions": [] })),
+        &mut conn,
+        "nierto_com",
+        false,
+    );
+    assert_eq!(denied.status, "error");
+
+    // 3. Upsert entities (including a tenant-private entity)
+    for (site, id, risk, impact, kind, vis) in [
+        ("geodineum", "act-1", json!("low"), json!(0.95), "deploy", "public"),
+        ("geodineum", "act-2", json!("high"), json!(0.20), "deploy", "public"),
+        ("nierto_com", "act-priv", json!(0.05), json!(0.99), "deploy", "private"),
+    ] {
+        let u = ct::handle_custom_topo_upsert(
+            &mk("custom_topo_upsert", json!({
+                "topology": "actions",
+                "id": id,
+                "visibility": vis,
+                "axes": { "risk": risk, "impact": impact },
+                "facets": { "kind": [kind] }
+            })),
+            &mut conn,
+            site,
+            false,
+        );
+        assert_eq!(u.status, "ok", "{:?}", u.error);
+    }
+
+    // 4. Pareto frontier query as another tenant (`site_other`) sees only public non-dominated act-1
+    let p = ct::handle_custom_topo_discover(
+        &mk("custom_topo_discover", json!({
+            "topology": "actions",
+            "mode": "pareto",
+            "objectives": [
+                { "axis": "risk", "direction": "at_most", "target": 0.0 },
+                { "axis": "impact", "direction": "at_least", "target": 1.0 }
+            ]
+        })),
+        &mut conn,
+        "site_other",
+        false,
+    );
+    assert_eq!(p.status, "ok", "{:?}", p.error);
+    let pv = p.result.unwrap();
+    assert_eq!(pv["total_matches"], 1, "only non-dominated public act-1 should survive: {}", pv);
+    assert_eq!(pv["results"][0]["id"], "act-1");
+
+    // 5. Export & verify hybrid Ed25519 + ML-DSA-65 checkpoint
+    let cp = ct::handle_custom_topo_checkpoint(
+        &mk("custom_topo_checkpoint", json!({ "topology": "actions" })),
+        &mut conn,
+        "geodineum",
+        false,
+    );
+    assert_eq!(cp.status, "ok", "{:?}", cp.error);
+    assert_eq!(cp.result.unwrap()["verified_pq"], true);
+
+    // 6. List & drop
+    let listed = ct::handle_custom_topo_list(
+        &mk("custom_topo_list", json!({})),
+        &mut conn,
+        "geodineum",
+        false,
+    );
+    assert_eq!(listed.result.unwrap()["count"], 1);
+
+    let dropped = ct::handle_custom_topo_drop(
+        &mk("custom_topo_drop", json!({ "topology": "actions", "confirm": "CONFIRM" })),
+        &mut conn,
+        "geodineum",
+        false,
+    );
+    assert_eq!(dropped.status, "ok", "{:?}", dropped.error);
+    assert!(!htt.exists(), "custom_topo_drop must remove .htt cartridge");
+
+    match prev_dir {
+        Some(v) => std::env::set_var("GNODE_HORON_DIR", v),
+        None => std::env::remove_var("GNODE_HORON_DIR"),
+    }
+}

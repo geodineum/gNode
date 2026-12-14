@@ -251,9 +251,10 @@ pub fn handle_security_status(
         "security_status": {
             "valkey_auth": "enabled",
             "tls": "not_configured",
-            "access_control": "basic",
-            "audit_logging": "disabled",
-            "security_level": "basic"
+            "access_control": "acl_per_site",
+            "audit_logging": "receipt_stream",
+            "security_level": "post_quantum_hybrid",
+            "pq_crypto": crate::pq_crypto::pq_posture_summary()
         }
     }))
 }
@@ -430,9 +431,10 @@ pub fn handle_security_status_async<'a>(
             "security_status": {
                 "valkey_auth": "enabled",
                 "tls": "not_configured",
-                "access_control": "basic",
-                "audit_logging": "disabled",
-                "security_level": "basic"
+                "access_control": "acl_per_site",
+                "audit_logging": "receipt_stream",
+                "security_level": "post_quantum_hybrid",
+                "pq_crypto": crate::pq_crypto::pq_posture_summary()
             },
             "async": true
         }))

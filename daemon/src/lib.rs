@@ -9,11 +9,18 @@ pub use daemon::{GNodeDaemon, Command, Response, ThreadConfig};
 // KeyBased architecture modules
 pub mod compute_handler;
 
-// Asset management (manifest-driven bundle builder — CMS extension)
+// Asset management (manifest-driven bundle builder — optional legacy in-process CMS)
+#[cfg(feature = "legacy-inprocess-cms")]
 pub mod asset_builder;
 
 // Geometric precision module (thin re-export from g_math crate)
 pub mod geometric_precision;
+
+// Post-Quantum Cryptography (FIPS 204 ML-DSA-65 / Dilithium, FIPS 203 ML-KEM-768 / Kyber, Hybrid, HMAC-SHA3-256)
+pub mod pq_crypto;
+
+// Custom Spatial Horon Topologies (users, actions, logs-anomalies, ...)
+pub mod custom_topology;
 
 
 // Utility functions

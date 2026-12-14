@@ -15,11 +15,14 @@ const REGISTER: [&str; 1] = ["register_service"];
 const DEREGISTER: [&str; 1] = ["deregister_service"];
 const EDGE_WRITE: [&str; 2] = ["topology_edge_add", "topology_edge_remove"];
 const CHANNEL_OPERATOR: [&str; 6] = ["channel_open", "direct_provision", "channel_info", "channel_list", "direct_info", "direct_list"];
-const OPERATOR_ORCHESTRATION: [&str; 4] = [
+const OPERATOR_ORCHESTRATION: [&str; 7] = [
     "constellation_status",
     "topology_checkpoint",
     "topology_what_if",
     "extension_supervisor_status",
+    "custom_topo_create",
+    "custom_topo_drop",
+    "custom_topo_checkpoint",
 ];
 const STREAM_READ: [&str; 4] = ["stream_info", "stream_group_info", "stream_consumer_info", "stream_pending"];
 const DISCOVER_ENDPOINTS: [&str; 2] = ["discover_with_endpoints", "service_endpoints"];
@@ -133,17 +136,64 @@ const TEMPLATE_COMMANDS: [&str; 5] = [
     "invalidate_template",
 ];
 
+/// Separator between `{tenant}` and bare template ID (cannot appear in site IDs or template IDs).
+pub const TEMPLATE_KEY_SEP: &str = "|";
+
 fn owned_template_name(tenant: &str, id: &str) -> String {
-    format!("{}{}{}", tenant, crate::integration::template_renderer::TEMPLATE_KEY_SEP, id)
+    format!("{}{}{}", tenant, TEMPLATE_KEY_SEP, id)
+}
+
+/// Pure regex helper (zero Tera dependency): returns true if any `include`, `extends`,
+/// or `import` tag does not start with a single quoted literal template name.
+fn names_a_template_otherwise(content: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref TAG_PATTERN: regex::Regex = regex::Regex::new(
+            r"\{%[-+]?\s*(?:include|extends|import)\b\s*(.?)"
+        ).unwrap();
+    }
+    TAG_PATTERN
+        .captures_iter(content)
+        .any(|c| !matches!(&c[1], "\"" | "'"))
+}
+
+/// Pure regex helper (zero Tera dependency): rewrite every literal
+/// `{% include|extends|import 'name' %}` directive into `{tenant}|{name}`.
+fn rewrite_site_includes(tenant: &str, content: &str) -> Result<String, String> {
+    if tenant.is_empty() || tenant.contains('|') || tenant.contains("__") {
+        return Err(format!("invalid tenant id {:?}", tenant));
+    }
+    if names_a_template_otherwise(content) {
+        return Err(
+            "Templates may only include, extend, or import a single quoted template name"
+                .to_string(),
+        );
+    }
+    lazy_static::lazy_static! {
+        static ref NAMED_INCLUDE: regex::Regex = regex::Regex::new(
+            r#"(\{%[-+]?\s*(?:include|extends|import)\s+)(["'])([^"']+)["']"#
+        ).unwrap();
+    }
+    let prefix = format!("{}{}", tenant, TEMPLATE_KEY_SEP);
+    for cap in NAMED_INCLUDE.captures_iter(content) {
+        let bare = cap[3].strip_prefix(&prefix).unwrap_or(&cap[3]);
+        if bare.is_empty() || bare.contains('|') || bare.contains("__") || bare.contains("..") {
+            return Err(format!("invalid included template name {:?}", &cap[3]));
+        }
+    }
+    Ok(NAMED_INCLUDE
+        .replace_all(content, |c: &regex::Captures| {
+            let bare = c[3].strip_prefix(&prefix).unwrap_or(&c[3]);
+            format!("{}{}{}{}{}{}", &c[1], &c[2], tenant, TEMPLATE_KEY_SEP, bare, &c[2])
+        })
+        .into_owned())
 }
 
 /// Scope every tenant's template IDs and literal `include`/`extends`/`import`
 /// targets with `{tenant}|` at the daemon guard boundary.
 ///
-/// This guarantees cross-tenant template isolation even when a signed CMS
-/// extension calls the legacy un-scoped `register_template`/`render_template`
-/// wrappers (audit #1), while also refusing non-literal include forms and
-/// namespace separator spoofing (`|` and legacy `__`).
+/// This guarantees cross-tenant template isolation for both out-of-process
+/// `gnode-cms-worker` and legacy compiled-in CMS handlers, with zero `tera`
+/// crate dependency in base `gNode`.
 fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
     if !TEMPLATE_COMMANDS.contains(&canonical(&command.command).as_str()) {
         return None;
@@ -159,10 +209,10 @@ fn own_templates(tenant: &str, command: &mut Command) -> Option<String> {
         p.insert("template_id".into(), Value::String(owned_template_name(tenant, &id)));
     }
     if let Some(content) = p.get("content").and_then(Value::as_str).map(str::to_string) {
-        if crate::integration::template_renderer::names_a_template_otherwise(&content) {
+        if names_a_template_otherwise(&content) {
             return Some(format!("{} may name a template only as one quoted name", tenant));
         }
-        match crate::integration::template_renderer::rewrite_site_includes(tenant, &content) {
+        match rewrite_site_includes(tenant, &content) {
             Ok(rewritten) => {
                 p.insert("content".into(), Value::String(rewritten));
             }

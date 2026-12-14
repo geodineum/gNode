@@ -21,3 +21,10 @@ pub const AUTHOR_PUBKEY: [u8; 32] = [
     0x52, 0x2f, 0x94, 0x18, 0x81, 0x1d, 0x14, 0x96,
     0x88, 0xbf, 0xc5, 0xce, 0x87, 0xf9, 0x9a, 0x29,
 ];
+
+/// Optional NIST FIPS 204 ML-DSA-65 author public key (1,952 bytes) for hybrid
+/// classical + post-quantum extension verification (`extension.pq.sig`).
+///
+/// Set to `Some(&[...])` once the offline ML-DSA-65 author keypair is provisioned
+/// and all shipped extensions carry `extension.pq.sig`.
+pub const AUTHOR_MLDSA65_PUBKEY: Option<&[u8]> = None;

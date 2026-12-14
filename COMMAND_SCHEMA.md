@@ -2,8 +2,8 @@
 
 Definitive reference for all daemon commands and ValKey Lua functions.
 
-**Base daemon**: 44 commands, 23 Lua libraries (210 functions)
-**With CMS extension** (default companion; opt out with `GEODINEUM_SKIP_CMS=true`): 63 commands, 24 Lua libraries (220 functions)
+**Base daemon**: 51 commands, 23 Lua libraries (210 functions)
+**With CMS extension** (standalone out-of-process `gnode-cms-worker` via `GNODE_EXT_WORKER_DIR`, or `--features legacy-inprocess-cms`): 70 commands, 24 Lua libraries (220 functions)
 
 > Counting basis — *commands* = one canonical command per row in Part 1
 > (the uppercase / camelCase / short forms are aliases, not separate
@@ -200,6 +200,22 @@ Source: `daemon/src/integration/handlers/geometric.rs`, `daemon/src/integration/
 | `pareto_discover` | `PARETO_DISCOVER` | `{shape?, environment?, filters?: [...], objectives?: [...], limit?, entities?}` | `{frontier, receipt, candidates_scanned, elapsed_us}` | Exact multi-objective Pareto non-dominated frontier over the Horon `.htt` projection with SHA3-256 `QueryReceipt` (tenant-isolated) |
 | `topology_checkpoint` | `TOPOLOGY_CHECKPOINT` | `{constellation?}` | `{checkpoint, verified, entity_count, path}` | Compact, seal epoch, verify `fsck`, and emit an Ed25519 C2SP-style `SignedCheckpoint` for zero-credential edge mirrors (operator-only) |
 | `topology_what_if` | `TOPOLOGY_WHAT_IF` | `{mutations: [...], query: {...}}` | `{baseline, simulated, diff, baseline_receipt, simulated_receipt}` | Speculative dry-run simulation on an isolated `.htt` clone returning baseline vs. simulated routing diff and receipts with zero live mutation (operator-only) |
+
+---
+
+### Custom Spatial Horon Topologies (7 commands)
+
+Source: `daemon/src/custom_topology.rs` and `daemon/src/integration/handlers/custom_topology.rs`. Create, populate, query (`filter`, Q64.64 `stratified`, exact `pareto`), and PQ-checkpoint arbitrary named spatial topologies (e.g. `users`, `actions`, `logs-anomalies`), each backed by ValKey `{c}:gnode:topo:<name>` plus its own persistent Horon `.htt` cartridge under `GNODE_HORON_DIR`. Supports `spatial` and bounded `windowed_stream` retention policies.
+
+| Command | Aliases | Parameters | Returns | Description |
+|---------|---------|------------|---------|-------------|
+| `custom_topo_create` | `CUSTOM_TOPO_CREATE` | `{name, description?, dimensions: [{name, kind: "ordered"\|"categorical", values?}], retention_mode?: "spatial"\|"windowed_stream", max_entries?, ttl_ms?, constellation?}` | `{created, constellation, topology, topology_key, horon_path, ordered_dims, retention}` | Create a custom spatial Horon topology and initialize its persistent `.htt` cartridge (operator-only) |
+| `custom_topo_list` | `CUSTOM_TOPO_LIST` | `{constellation?}` | `{constellation, count, topologies: [...]}` | List custom spatial Horon topologies in the constellation |
+| `custom_topo_upsert` | `CUSTOM_TOPO_UPSERT` | `{topology, id, entity_type?, visibility?: "public"\|"private", axes?: {...}, facets?: {...}, metadata?, updated_ms?, constellation?}` | `{status, constellation, topology, id, gen, entity_count, evicted}` | Upsert an entity or sliding-window feature vector into ValKey + push-sync into `<c>-topo-<name>.htt` |
+| `custom_topo_delete_entity` | `CUSTOM_TOPO_DELETE_ENTITY` | `{topology, id, constellation?}` | `{status, topology, id, gen, entity_count}` | Delete an entity from ValKey + local Horon `.htt` (tenant-scoped ownership enforced) |
+| `custom_topo_discover` | `CUSTOM_TOPO_DISCOVER` | `{topology, mode?: "filter"\|"stratified"\|"pareto", facets?, axes?, absent?, filters?, objectives?, norm?, prefer_headroom?, limit?, constellation?}` | `{topology, mode, lookup: "horon", total_matches, candidates_scanned, results, receipt}` | O(1) gen-gated sync + spatial/stratified/Pareto discovery with SHA3-256 `QueryReceipt` and strict pre-limit tenant isolation |
+| `custom_topo_checkpoint` | `CUSTOM_TOPO_CHECKPOINT` | `{topology, constellation?}` | `{topology, checkpoint, verified_pq}` | Export dual Ed25519 + hybrid ML-DSA-65 (FIPS 204) signed checkpoint for `<c>-topo-<name>.htt` (operator-only) |
+| `custom_topo_drop` | `CUSTOM_TOPO_DROP` | `{topology, confirm: "CONFIRM", constellation?}` | `{dropped, constellation, topology}` | Drop a custom topology from ValKey and remove its local `.htt` cartridge (operator-only) |
 
 ---
 
@@ -789,9 +805,9 @@ Asset storage and bundle manifest management.
 
 | Tier | Libraries | Functions | Commands |
 |------|-----------|-----------|----------|
-| Base | 23 | 210 | 44 |
+| Base | 23 | 210 | 51 |
 | CMS (default companion) | 1 | 10 | 19 |
-| **Total (core + CMS)** | **24** | **220** | **63** |
+| **Total (core + CMS)** | **24** | **220** | **70** |
 
 Additional signed extensions are commercial and load from `$GNODE_EXT_DIR`;
 they contribute their own libraries, functions, and commands and are

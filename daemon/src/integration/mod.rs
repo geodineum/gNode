@@ -197,14 +197,19 @@ pub use connection_manager::{
     with_retry_connection,
 };
 
-// Content processing modules (CMS extension)
+// Content processing modules (compression stays in base; CSS/JS minifier & Tera
+// live in standalone out-of-process `gnode-cms-worker`, or optional `legacy-inprocess-cms`).
+#[cfg(feature = "legacy-inprocess-cms")]
 pub mod content_minifier;
 pub mod content_compressor;
+#[cfg(feature = "legacy-inprocess-cms")]
 pub use content_minifier::{minify_safe, MinifyStats, MinifyError};
 pub use content_compressor::{compress_smart, compress_and_encode, decode_and_decompress, CompressionStats, CompressionError};
 
-// Template rendering module (CMS extension)
+// Template rendering module (optional legacy in-process CMS only)
+#[cfg(feature = "legacy-inprocess-cms")]
 pub mod template_renderer;
+#[cfg(feature = "legacy-inprocess-cms")]
 pub use template_renderer::{
     register_template,
     register_template_for_site,

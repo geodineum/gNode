@@ -495,3 +495,49 @@ pub fn sign_worker_extension(ext_dir: &Path, signing_seed: &[u8; 32]) -> Result<
     let sk = SigningKey::from_bytes(signing_seed);
     Ok(sk.sign(canonical.as_bytes()).to_bytes())
 }
+
+/// Sign a format-v2 worker extension directory with a 32-byte ML-DSA-65 (FIPS 204)
+/// seed, returning the 3,309-byte PQ signature (for writing `extension.pq.sig`).
+pub fn sign_worker_extension_pq(ext_dir: &Path, mldsa65_seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    validate_identifier(&manifest.name)?;
+    let worker_rel = manifest
+        .worker_binary
+        .as_deref()
+        .ok_or_else(|| "extension.yaml missing worker_binary".to_string())?;
+    let (canonical, _, _, _) =
+        build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, worker_rel)?;
+    crate::pq_crypto::mldsa65_sign(mldsa65_seed, canonical.as_bytes())
+}
+
+/// Strictly verify a format-v2 out-of-process worker extension against BOTH
+/// Ed25519 (`extension.sig`) AND ML-DSA-65 (`extension.pq.sig`).
+///
+/// Fails closed if either signature is missing, malformed, or invalid.
+pub fn verify_worker_extension_hybrid(
+    ext_dir: &Path,
+    ed25519_pubkey: &[u8; 32],
+    mldsa65_pubkey: &[u8],
+) -> Result<VerifiedWorkerExtension, String> {
+    let verified = verify_worker_extension_with_key(ext_dir, ed25519_pubkey)?;
+    let pq_sig_path = ext_dir.join("extension.pq.sig");
+    if !pq_sig_path.is_file() {
+        return Err("post-quantum extension.pq.sig missing".into());
+    }
+    let pq_sig =
+        std::fs::read(&pq_sig_path).map_err(|e| format!("read extension.pq.sig: {}", e))?;
+    let manifest_bytes = std::fs::read(ext_dir.join("extension.yaml"))
+        .map_err(|e| format!("read extension.yaml: {}", e))?;
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    let (canonical, _, _, _) =
+        build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, &verified.worker_binary_rel)?;
+    if !crate::pq_crypto::mldsa65_verify(mldsa65_pubkey, canonical.as_bytes(), &pq_sig) {
+        return Err("post-quantum ML-DSA-65 signature rejected over canonical hashes".into());
+    }
+    Ok(verified)
+}

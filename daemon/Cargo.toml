@@ -32,6 +32,10 @@ include = [
 # the AUTHOR_PUBKEY's offline private key, place under $GNODE_EXT_DIR.
 # To disable: don't clone (or delete) the extension dir.
 default = []
+# Opt-in legacy compiled-in CMS handlers (Tera + lightningcss + minifier).
+# Default base gNode is completely free of Tera/CSS/JS crates and runs
+# gNode-CMS as an isolated out-of-process gnode-ext-ipc-v1 worker binary.
+legacy-inprocess-cms = ["dep:tera", "dep:lightningcss", "dep:minifier"]
 
 [dependencies]
 # Q64.64 fixed-point arithmetic (replaces hand-rolled Q32.32 in geometric_precision.rs)
@@ -82,13 +86,13 @@ thread-id = "4.0.0" # For getting thread IDs for batch uniqueness
 rand = "0.8.5" # For random number generation in batch handling
 chrono = "0.4.23" # For timestamp formatting in logs and format transformations
 
-# Content processing (HTML uses zero-network pure-Rust minifier in content_minifier.rs)
-lightningcss = "1.0.0-alpha.68"  # Rust-native CSS minification
-minifier = "0.2"       # Safe JS minification (AST-free but semantic-preserving)
+# Content processing & templating — optional legacy in-process CMS only.
+# Default base gNode builds without tera, lightningcss, or minifier (standalone
+# out-of-process `gnode-cms-worker` owns those crates under `gnode-ext-ipc-v1`).
+lightningcss = { version = "1.0.0-alpha.68", optional = true }
+minifier = { version = "0.2", optional = true }
 flate2 = "1.0"         # gzip compression/decompression
-
-# Template rendering (unconditional)
-tera = "1.19"          # Runtime template engine with auto-escape
+tera = { version = "1.19", optional = true }
 
 # Signal handling for graceful shutdown
 signal-hook = "0.3"
@@ -106,6 +110,10 @@ sha2 = "0.10"
 
 # Fingerprints of the signals the daemon publishes through gNode-SIGNALS (SHA3-256, its contract).
 sha3 = "0.10"
+
+# Post-Quantum Cryptography (NIST FIPS 204 ML-DSA-65 / Dilithium + FIPS 203 ML-KEM-768 / Kyber)
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
 
 [build-dependencies]
 # Verifying signatures on optional extension manifests at build time.
@@ -128,6 +136,7 @@ path = "src/main.rs"
 [[bin]]
 name = "gnode-render-worker"
 path = "src/bin/render_worker.rs"
+required-features = ["legacy-inprocess-cms"]
 
 [[bin]]
 name = "gnode-ext-worker-ref"

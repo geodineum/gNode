@@ -71,8 +71,23 @@ Most PHP callers never touch the wire at all - they use the reference client,
     SHA3-256 `QueryReceipt`.
   - `stratified_discover` & `pareto_discover` — two-stage Q64.64 asymmetric
     shortfall ranking and exact multi-objective Pareto non-dominated frontiers.
-  - `topology_checkpoint` & `topology_what_if` — Ed25519 C2SP-style signed
-    checkpoints for zero-credential edge mirrors and dry-run routing simulation.
+  - `topology_checkpoint` & `topology_what_if` — dual Ed25519 + hybrid ML-DSA-65
+    (FIPS 204) signed checkpoints for zero-credential edge mirrors and dry-run
+    routing simulation.
+  - **Custom spatial Horon topologies** (`custom_topo_create`, `custom_topo_upsert`,
+    `custom_topo_discover`, `custom_topo_checkpoint`, `custom_topo_drop`) — spin up
+    dedicated spatial `.htt` cartridges (`users`, `actions`, `logs-anomalies`) with
+    `spatial` or bounded `windowed_stream` retention, Q64.64 stratified shortfall,
+    and exact Pareto frontiers.
+- **Post-Quantum Cryptography (`pq_crypto.rs`)** — NIST FIPS 204 **ML-DSA-65**
+  (Dilithium3) + hybrid **`hybrid-ed25519-mldsa65`** receipts, Horon checkpoints,
+  and `extension.pq.sig` verification; NIST FIPS 203 **ML-KEM-768** (Kyber768)
+  authenticated session envelopes; and a pure symmetric **`hmac-sha3-256`** MAC
+  fallback.
+- **Lean Tera-free base + Out-of-process signed extensions (`gnode-ext-ipc-v1`)** —
+  default `gnode-daemon` builds with zero `tera`, `lightningcss`, or `minifier`
+  dependencies; `gNode-CMS` runs as a standalone `gnode-cms-worker` binary under
+  kernel `prlimit` + `env_clear()` with host-mediated site-scoped `valkey_fcall` RPC.
 - **Inter-service routing** - a command tagged with a relay target is resolved,
   permission-checked, optionally format-translated, and forwarded to the target's
   stream, so the sender needs no ACL on the target's keyspace.

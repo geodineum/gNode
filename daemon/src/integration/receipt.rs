@@ -232,16 +232,32 @@ pub trait SignatureScheme: Send + Sync {
 
 /// Resolve an algorithm id to its scheme. The single place algorithms are
 /// registered — add a variant here to add a scheme.
+///
+/// Supported schemes:
+/// - `hybrid-ed25519-mldsa65` (recommended default — BOTH Ed25519 + NIST FIPS 204 ML-DSA-65)
+/// - `ml-dsa-65` (pure NIST FIPS 204 / CRYSTALS-Dilithium Level 3)
+/// - `hmac-sha3-256` (symmetric keyed MAC fallback — no public-key assumption)
+/// - `ed25519` (classical RFC 8032 — preserved for backward verification & legacy keys)
 pub fn scheme_for(alg_id: &str) -> Option<Box<dyn SignatureScheme>> {
     match alg_id {
         "ed25519" => Some(Box::new(Ed25519Scheme)),
+        "ml-dsa-65" => Some(Box::new(MlDsa65Scheme)),
+        "hybrid-ed25519-mldsa65" => Some(Box::new(HybridEd25519MlDsa65Scheme)),
+        "hmac-sha3-256" => Some(Box::new(HmacSha3_256Scheme)),
         _ => None,
     }
 }
 
-/// The default scheme for new signers until an operator selects otherwise.
+/// The default scheme for newly generated node signers.
+/// Overridable via `GNODE_RECEIPT_ALG` (`hybrid-ed25519-mldsa65`, `ml-dsa-65`, `hmac-sha3-256`, `ed25519`).
+/// Existing key files on disk declare their own `<alg>:<hex>` prefix and load unchanged.
 pub fn default_scheme() -> Box<dyn SignatureScheme> {
-    Box::new(Ed25519Scheme)
+    if let Ok(alg) = std::env::var("GNODE_RECEIPT_ALG") {
+        if let Some(s) = scheme_for(alg.trim()) {
+            return s;
+        }
+    }
+    Box::new(HybridEd25519MlDsa65Scheme)
 }
 
 /// Ed25519 adapter.
@@ -276,6 +292,108 @@ impl SignatureScheme for Ed25519Scheme {
         let vk = match VerifyingKey::from_bytes(&pk) { Ok(v) => v, Err(_) => return false };
         let sig: [u8; 64] = match sig.try_into() { Ok(b) => b, Err(_) => return false };
         vk.verify(msg, &Signature::from_bytes(&sig)).is_ok()
+    }
+}
+
+/// NIST FIPS 204 ML-DSA-65 (CRYSTALS-Dilithium Level 3) post-quantum signature adapter.
+pub struct MlDsa65Scheme;
+
+impl SignatureScheme for MlDsa65Scheme {
+    fn alg_id(&self) -> &'static str { crate::pq_crypto::ALG_MLDSA65 }
+
+    fn generate(&self) -> (Vec<u8>, Vec<u8>) {
+        let (seed, pk) = crate::pq_crypto::mldsa65_generate();
+        (seed.to_vec(), pk)
+    }
+
+    fn public_from_private(&self, private_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let seed: [u8; 32] = private_bytes
+            .try_into()
+            .map_err(|_| "ml-dsa-65 private seed must be 32 bytes".to_string())?;
+        Ok(crate::pq_crypto::mldsa65_public_from_seed(&seed))
+    }
+
+    fn sign(&self, private_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+        let seed: [u8; 32] = private_bytes
+            .try_into()
+            .map_err(|_| "ml-dsa-65 private seed must be 32 bytes".to_string())?;
+        crate::pq_crypto::mldsa65_sign(&seed, msg)
+    }
+
+    fn verify(&self, public_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        crate::pq_crypto::mldsa65_verify(public_bytes, msg, sig)
+    }
+}
+
+/// Composite Hybrid Ed25519 + ML-DSA-65 adapter (BOTH must verify).
+pub struct HybridEd25519MlDsa65Scheme;
+
+impl SignatureScheme for HybridEd25519MlDsa65Scheme {
+    fn alg_id(&self) -> &'static str { crate::pq_crypto::ALG_HYBRID_ED25519_MLDSA65 }
+
+    fn generate(&self) -> (Vec<u8>, Vec<u8>) {
+        let (seed, pk) = crate::pq_crypto::hybrid_generate();
+        (seed.to_vec(), pk)
+    }
+
+    fn public_from_private(&self, private_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let seed: [u8; 64] = private_bytes
+            .try_into()
+            .map_err(|_| "hybrid-ed25519-mldsa65 private seed must be 64 bytes".to_string())?;
+        Ok(crate::pq_crypto::hybrid_public_from_seed(&seed))
+    }
+
+    fn sign(&self, private_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+        let seed: [u8; 64] = private_bytes
+            .try_into()
+            .map_err(|_| "hybrid-ed25519-mldsa65 private seed must be 64 bytes".to_string())?;
+        crate::pq_crypto::hybrid_sign(&seed, msg)
+    }
+
+    fn verify(&self, public_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        crate::pq_crypto::hybrid_verify(public_bytes, msg, sig)
+    }
+}
+
+/// Pure symmetric HMAC-SHA3-256 fallback (immune even to a hypothetical public-key collapse).
+/// Note: For symmetric MAC verification, `public_bytes` passed to `verify` is the shared 32-byte key.
+pub struct HmacSha3_256Scheme;
+
+impl SignatureScheme for HmacSha3_256Scheme {
+    fn alg_id(&self) -> &'static str { crate::pq_crypto::ALG_HMAC_SHA3_256 }
+
+    fn generate(&self) -> (Vec<u8>, Vec<u8>) {
+        use rand::RngCore;
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        // Never publish the symmetric secret as a "public key"; expose its SHA3-256 key-id hash.
+        let mut h = sha3::Sha3_256::new();
+        use sha3::Digest as _;
+        h.update(b"gnode-hmac-keyid-v1|");
+        h.update(key);
+        (key.to_vec(), h.finalize().to_vec())
+    }
+
+    fn public_from_private(&self, private_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        if private_bytes.len() < 32 {
+            return Err("hmac-sha3-256 key must be at least 32 bytes".to_string());
+        }
+        use sha3::Digest as _;
+        let mut h = sha3::Sha3_256::new();
+        h.update(b"gnode-hmac-keyid-v1|");
+        h.update(private_bytes);
+        Ok(h.finalize().to_vec())
+    }
+
+    fn sign(&self, private_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
+        if private_bytes.len() < 32 {
+            return Err("hmac-sha3-256 key must be at least 32 bytes".to_string());
+        }
+        Ok(crate::pq_crypto::hmac_sha3_256(private_bytes, msg).to_vec())
+    }
+
+    fn verify(&self, shared_key_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+        crate::pq_crypto::hmac_sha3_256_verify(shared_key_bytes, msg, sig)
     }
 }
 
@@ -869,5 +987,51 @@ mod tests {
         assert!(f.iter().any(|(k, v)| k == "e" && v == "boom"));
         let canon = String::from_utf8(r.canonical_bytes()).unwrap();
         assert!(canon.contains("e=boom\n"));
+    }
+
+    #[test]
+    fn test_pq_mldsa65_hybrid_and_hmac_receipt_roundtrips() {
+        // 1. Pure ML-DSA-65 (FIPS 204)
+        let pq_scheme = MlDsa65Scheme;
+        let (priv_b, pub_b) = pq_scheme.generate();
+        let signer = NodeSigner {
+            scheme: Box::new(MlDsa65Scheme),
+            private_bytes: priv_b,
+            public_bytes: pub_b.clone(),
+        };
+        let mut r = Receipt::for_response("req-pq", "geometric_discover", "ok", None, "geodineum", "aesir", 100, "ref", "body");
+        r.sign(&signer).unwrap();
+        assert_eq!(r.alg, "ml-dsa-65");
+        assert!(r.verify(&pub_b));
+        let mut tampered = r.clone();
+        tampered.command = "evil".to_string();
+        assert!(!tampered.verify(&pub_b));
+
+        // 2. Hybrid Ed25519 + ML-DSA-65 (default for new nodes)
+        let hyb_scheme = HybridEd25519MlDsa65Scheme;
+        let (h_priv, h_pub) = hyb_scheme.generate();
+        let h_signer = NodeSigner {
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
+            private_bytes: h_priv,
+            public_bytes: h_pub.clone(),
+        };
+        let mut hr = Receipt::for_response("req-hyb", "stratified_discover", "ok", None, "geodineum", "aesir", 101, "ref", "body");
+        hr.sign(&h_signer).unwrap();
+        assert_eq!(hr.alg, "hybrid-ed25519-mldsa65");
+        assert!(hr.verify(&h_pub));
+
+        // 3. Pure symmetric HMAC-SHA3-256 fallback (survives public-key collapse)
+        let mac_key = vec![0x99u8; 32];
+        let mac_pub = HmacSha3_256Scheme.public_from_private(&mac_key).unwrap();
+        let mac_signer = NodeSigner {
+            scheme: Box::new(HmacSha3_256Scheme),
+            private_bytes: mac_key.clone(),
+            public_bytes: mac_pub,
+        };
+        let mut mr = Receipt::for_response("req-mac", "ping", "ok", None, "geodineum", "aesir", 102, "ref", "body");
+        mr.sign(&mac_signer).unwrap();
+        assert_eq!(mr.alg, "hmac-sha3-256");
+        assert!(mr.verify(&mac_key));
+        assert!(!mr.verify(&[0x11u8; 32]));
     }
 }
