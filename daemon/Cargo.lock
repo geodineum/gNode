@@ -920,9 +920,9 @@ dependencies = [
 
 [[package]]
 name = "g_math"
-version = "0.7.8"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ab14e26c36b6cdd1a747d0e03a02bbbf44540e6656f14b9dd542a32d6ed68b5"
+checksum = "317f4e8786f16891d1994a93a218447847ed0c1e533b9ccd0f4c5ce2620d6579"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -1119,9 +1119,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec760f8f817e4f3114349ae98eb8e451da1096657054338534fa94ac6d443067"
+checksum = "ded3ef7ea7491fa560def617a63ef8d3a787d1a0a7844b03189a3f6c0ac7d9fb"
 dependencies = [
  "crc32fast",
  "ed25519-dalek",
@@ -1135,9 +1135,9 @@ dependencies = [
 
 [[package]]
 name = "horon-engine"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cb86c23240e2fd2c926418fdaa9269149cd9e36d29752b3be37de386b67d7cc"
+checksum = "79ce72a44f225caa94a129a08aa8ec1927d680049f1aaf30fbd5c4e09a3715e5"
 dependencies = [
  "dashmap",
  "g_math",
