@@ -67,6 +67,24 @@ entries:
       Prefix used in place of per-site site_id for infrastructure-level
       ValKey keys (gNode is not a per-site service).
 
+  - key: GNODE_HORON_DIR
+    type: path
+    default: /opt/geodineum/gNode/.gnode/horon
+    mutable: false
+    description: >-
+      Persistent directory for gNode's deterministic Horon (.htt) topology
+      cartridges (one <constellation>-topology.htt per served constellation).
+      Backs geometric_discover, stratified_discover, pareto_discover,
+      topology_checkpoint, and topology_what_if.
+
+  - key: GNODE_CHECKPOINT_KEY_PATH
+    type: path
+    default: ""
+    mutable: false
+    description: >-
+      Optional path to a 32-byte Ed25519 signing seed (hex or ed25519:<hex>)
+      used to sign C2SP-style Horon topology checkpoints for edge mirrors.
+
   - key: GNODE_NODE_ID
     type: string
     default: ""

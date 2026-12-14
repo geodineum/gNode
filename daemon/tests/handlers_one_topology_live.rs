@@ -55,7 +55,8 @@ fn the_sync_lane_registers_discovers_and_deregisters_by_name() {
     assert_eq!(v["results"][0]["service_id"], "gflow");
     assert_eq!(v["results"][0]["colour"]["domain"][0], "workflow", "colour rides in the answer");
     assert_eq!(v["results"][0]["metadata"]["manifest"], "gFlow/geodeploy.yaml");
-    assert_eq!(v["lookup"], "index");
+    assert_eq!(v["lookup"], "horon");
+    assert_eq!(v["receipt"]["receipt_hash"].as_str().unwrap().len(), 64, "SHA3-256 Horon receipt returned");
     let r = h::discover(&mut conn, "nierto_com", json!({}));
     assert_eq!(r.result.unwrap()["total_matches"], 2, "default layer 3 covers site and daemon");
 
@@ -163,4 +164,88 @@ async fn the_async_and_sync_lanes_answer_the_same_query_alike() {
     let r = h::discover_async(&mut a, "nierto_com", q).await.result.unwrap();
     assert_eq!(s["total_matches"], 2, "closed range [v2, v5]: b and c (M6)");
     assert_eq!(s["results"], r["results"], "sync equals async");
+}
+
+#[test]
+#[ignore]
+fn push_sync_persists_horon_cartridge_and_recovers_without_valkey() {
+    let Some((client, c)) = setup() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let prev_dir = std::env::var_os("GNODE_HORON_DIR");
+    std::env::set_var("GNODE_HORON_DIR", dir.path());
+
+    let mut conn = client.get_connection().unwrap();
+    // Initial sync establishes watermark at setup()'s node-alpha gen.
+    let synced = gnode::integration::handlers::horon_mesh::sync_constellation(&mut conn, &c).unwrap();
+    let gen_before: u64 = redis::cmd("FCALL_RO")
+        .arg("GNODE_TOPO_GEN").arg(1).arg(c.key())
+        .query(&mut conn).unwrap();
+    assert_eq!(synced.last_synced_gen(), Some(gen_before));
+
+    let r = h::register(&mut conn, "nierto_com", json!({
+        "id": "gshield", "shape": "daemon", "environment": "production",
+        "axes": {
+            "protocol": ["gnode_stream", "http_rest"],
+            "domain": ["identity", "logging"],
+            "implementation_language": "rust",
+            "contract_version": "v4"
+        },
+        "metadata": { "owner": "constellation" },
+        "on": "node-alpha"
+    }));
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+
+    let htt_path = dir.path().join("geodineum-topology.htt");
+    assert!(htt_path.exists(), "GNODE_HORON_DIR must persist geodineum-topology.htt on register");
+
+    // Verify in-process cached projection watermark already advanced to ValKey gen via O(1) push-sync.
+    let live_gen: u64 = redis::cmd("FCALL_RO")
+        .arg("GNODE_TOPO_GEN").arg(1).arg(c.key())
+        .query(&mut conn).unwrap();
+    assert!(live_gen > gen_before);
+    let cached = gnode::integration::handlers::horon_mesh::projection_for("geodineum").unwrap();
+    assert_eq!(
+        cached.last_synced_gen(),
+        Some(live_gen),
+        "register must push-sync Horon watermark to ValKey gen without full HGETALL"
+    );
+    // Simulate a daemon restart: drop open Arc handles and release the .htt file lock.
+    drop(synced);
+    drop(cached);
+    gnode::integration::handlers::horon_mesh::evict_projection("geodineum");
+
+    // Open a brand-new HoronTopologyProjection from disk with NO ValKey connection and query capabilities + axes.
+    let cold = gnode::horon_mesh::HoronTopologyProjection::open(
+        &htt_path,
+        "gnode/geodineum/topology.htt",
+        [7u8; 32],
+    ).unwrap();
+    let filters = Filters::default()
+        .facet("domain", &["identity"])
+        .facet("protocol", &["gnode_stream"])
+        .range("contract_version", 0.3, 0.5);
+    let q = gnode::horon_mesh::OneTopologyQuery::from_filters("3.3", &filters, 0).unwrap();
+    let found = cold.discover_one_topology("nierto_com", &q).unwrap();
+    assert_eq!(found.matches.len(), 1, "cold Horon .htt must recover capability & axis match without ValKey");
+    assert_eq!(found.matches[0].entity.id, "gshield");
+    assert_eq!(found.matches[0].record["m"]["owner"], "constellation");
+    drop(cold);
+
+    // Deregister must push-remove from the persisted .htt cartridge as well.
+    let d = h::deregister(&mut conn, "nierto_com", json!({ "service_id": "gshield" }));
+    assert_eq!(d.status, "ok", "{:?}", d.error);
+    gnode::integration::handlers::horon_mesh::evict_projection("geodineum");
+    let cold_after = gnode::horon_mesh::HoronTopologyProjection::open(
+        &htt_path,
+        "gnode/geodineum/topology.htt",
+        [7u8; 32],
+    ).unwrap();
+    let after = cold_after.discover_one_topology("nierto_com", &q).unwrap();
+    assert_eq!(after.matches.len(), 0, "deregister must evict entity from persisted Horon .htt");
+    drop(cold_after);
+
+    match prev_dir {
+        Some(v) => std::env::set_var("GNODE_HORON_DIR", v),
+        None => std::env::remove_var("GNODE_HORON_DIR"),
+    }
 }

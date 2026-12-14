@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use gnode::topology_schema::{layer_code, layer_interval, TopologySchema};
+use gnode::constellation::{Constellation, Filters};
+use gnode::topology_schema::{layer_code, TopologySchema};
 use redis::Value;
 
 const TK: &str = "{geodineum}:gnode:constellation";
@@ -54,7 +55,9 @@ fn refused(conn: &mut redis::Connection, f: &str, args: &[&str], needle: &str) {
     }
 }
 
-fn score(v: f64) -> String { format!("{}", (v * Q48).round() as u64) }
+fn score(v: f64) -> String {
+    gnode::topology_schema::index_score(&gnode::geometric_precision::FixedPoint::from_f64(v)).to_string()
+}
 
 /// A 24-wide point with the layer at axis 0 and the given health/lifecycle doubles.
 fn record(shape: &str, env: &str, health: f64, lifecycle: f64) -> String {
@@ -101,7 +104,10 @@ fn registration_refuses_what_the_spec_says() {
     refused(&mut conn, "GNODE_TOPO_REGISTER", &["x", "3.1", &record("3.1", "production", 1.0, 0.25), "{}", r#"{"protocol":["carrier_pigeon"]}"#], "vocabulary");
     refused(&mut conn, "GNODE_TOPO_REGISTER", &["x", "3.1", &record("3.1", "production", 1.0, 0.25), "{}", r#"{"auth_method":["none","mtls"]}"#], "one value");
     refused(&mut conn, "GNODE_TOPO_REGISTER", &["x", "4.2", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "GNODE_TOPO_PLACE");
-    refused(&mut conn, "GNODE_TOPO_GET_ENTITIES", &["*"], "GNODE_TOPO_QUERY");
+    refused(&mut conn, "GNODE_TOPO_GET_ENTITIES", &["*"], "Horon");
+    // Retired duplicate Lua geometric query/ordering functions must no longer exist in ValKey.
+    refused(&mut conn, "GNODE_TOPO_QUERY", &["0", "1", "{}", "{}"], "Function not found");
+    refused(&mut conn, "GNODE_TOPO_ORDER", &["contract_version", "3", "0", "desc"], "Function not found");
     seed(&mut conn);
     refused(&mut conn, "GNODE_TOPO_PLACE", &["p", "4.2", "gflow", "gCore", "production", "gflow", "1", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "not a node");
     refused(&mut conn, "GNODE_TOPO_PLACE", &["p", "4.2", "gCore", "node-alpha", "production", "x", "1", &record("4.2", "production", 1.0, 0.25), "{}", "{}"], "places a service");
@@ -238,25 +244,29 @@ fn query_drives_by_layer_and_verifies_by_index_at_ten_thousand() {
         let colours = format!(r#"{{"protocol":["{}"],"implementation_language":"{}"}}"#, protocols[(i % 4) as usize], langs[(i % 7 % 4) as usize]);
         register(&mut conn, &format!("svc{i}"), shape, "production", &ordered, &colours);
     }
-    let (lo, hi) = layer_interval("3").unwrap();
-    let filters = format!(r#"{{"axes":{{"contract_version":["{}","{}"]}},"facets":{{"protocol":["grpc"],"implementation_language":["rust"]}}}}"#, score(0.2), score(0.3));
+    let c = Constellation::new("geodineum");
+    // Warm Horon once, then time the Horon-backed capability+axis query (O(1) gen check + Horon).
+    let filters = Filters::default()
+        .facet("protocol", &["grpc"])
+        .facet("implementation_language", &["rust"])
+        .range("contract_version", 0.2, 0.3);
+    let _ = c.query(&mut conn, "3", &filters, 0).unwrap();
     let t0 = Instant::now();
-    let hits: Vec<String> = fcall(&mut conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &filters, "{}"]).unwrap();
+    let hits = c.query(&mut conn, "3", &filters, 0).unwrap();
     let el = t0.elapsed();
     let expected = (0..10_000u32).filter(|i| i % 4 == 1 && i % 7 % 4 == 0 && (1..=2).contains(&(i % 5))).count();
     assert_eq!(hits.len(), expected, "every survivor and nothing else");
-    for h in &hits {
-        let v: serde_json::Value = serde_json::from_str(h).unwrap();
+    for v in &hits {
         assert_eq!(v["c"]["protocol"][0], "grpc");
         assert!(v["sh"].as_str().unwrap().starts_with("3."), "position, colour and record in one call");
     }
-    eprintln!("T6 on the real library: {} hits of 10,003 in {:.1} ms", hits.len(), el.as_secs_f64() * 1e3);
-    assert!(el.as_millis() < 60, "query took {:?}; the prototype measured 3-27 ms at 10^4", el);
-    let (lo, hi) = layer_interval("3.3").unwrap();
-    let daemons: Vec<String> = fcall(&mut conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), "{}", r#"{"limit":5}"#]).unwrap();
+    eprintln!("T6 via Horon: {} hits of 10,003 in {:.1} ms", hits.len(), el.as_secs_f64() * 1e3);
+    assert!(el.as_millis() < 60, "query took {:?}; expected < 60ms at 10^4", el);
+    let daemons = c.query(&mut conn, "3.3", &Filters::default(), 5).unwrap();
     assert_eq!(daemons.len(), 5, "limit honoured");
-    let order: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ORDER", &["contract_version", "3", "0", "desc"]).unwrap();
-    assert_eq!(order.len(), 6, "three ids with scores");
+    let proj = gnode::integration::handlers::horon_mesh::projection_for("geodineum").unwrap();
+    let order = proj.order_by_axis("geodineum", "contract_version", 3, 0, true);
+    assert_eq!(order.len(), 3, "top 3 ids ordered desc by contract_version via Horon");
 }
 
 fn fcall2<T: redis::FromRedisValue>(conn: &mut redis::Connection, f: &str, k2: &str, args: &[&str]) -> redis::RedisResult<T> {
@@ -308,8 +318,8 @@ fn the_lease_holder_alone_writes_derived_axes_and_unknown_entities_are_refused()
     assert_eq!(r[1], "undeclared", "a braced caller id is nobody (M11): the router derives the bare site");
 }
 
-fn ids(records: &[String]) -> Vec<String> {
-    records.iter().map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["id"].as_str().unwrap().to_string()).collect()
+fn ids(records: &[serde_json::Value]) -> Vec<String> {
+    records.iter().map(|v| v["id"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]
@@ -346,15 +356,14 @@ fn a_re_registration_that_leaves_out_a_stored_axis_is_refused_unless_it_replaces
 fn a_query_finds_what_does_not_declare_an_axis() {
     let Some(mut conn) = connect() else { return };
     seed(&mut conn);
-    let (lo, hi) = layer_interval("3").unwrap();
-    let found = ids(&fcall::<Vec<String>>(&mut conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), r#"{"absent":["contract_version"]}"#, "{}"]).unwrap());
+    let c = Constellation::new("geodineum");
+    let found = ids(&c.query(&mut conn, "3", &Filters::default().without("contract_version"), 0).unwrap());
     assert!(found.contains(&"geodine".to_string()) && found.contains(&"nierto_com".to_string()), "{found:?}");
     assert!(!found.contains(&"gflow".to_string()), "gflow declares contract_version");
-    let found = ids(&fcall::<Vec<String>>(&mut conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), r#"{"absent":["domain"]}"#, "{}"]).unwrap());
+    let found = ids(&c.query(&mut conn, "3", &Filters::default().without("domain"), 0).unwrap());
     assert!(!found.iter().any(|i| i == "gflow" || i == "geodine" || i == "nierto_com"), "all three declare a domain: {found:?}");
-    let (lo2, hi2) = layer_interval("2").unwrap();
-    let found = ids(&fcall::<Vec<String>>(&mut conn, "GNODE_TOPO_QUERY", &[&lo2.to_string(), &hi2.to_string(), r#"{"absent":["domain"],"facets":{"protocol":["library"]}}"#, "{}"]).unwrap());
-    for c in ["ValKey", "gCore", "gNode"] { assert!(found.contains(&c.to_string()), "{c} declares no domain: {found:?}"); }
-    let found = ids(&fcall::<Vec<String>>(&mut conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), r#"{"absent":["protocol"]}"#, "{}"]).unwrap());
+    let found = ids(&c.query(&mut conn, "2", &Filters::default().without("domain").facet("protocol", &["library"]), 0).unwrap());
+    for comp in ["ValKey", "gCore", "gNode"] { assert!(found.contains(&comp.to_string()), "{comp} declares no domain: {found:?}"); }
+    let found = ids(&c.query(&mut conn, "3", &Filters::default().without("protocol"), 0).unwrap());
     assert!(!found.iter().any(|i| i == "gflow" || i == "geodine" || i == "nierto_com"));
 }

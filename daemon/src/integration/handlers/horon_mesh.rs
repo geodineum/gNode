@@ -1,4 +1,4 @@
-//! Native `horon 0.19.0` Mesh Orchestrator Command Handlers.
+//! Native `horon 0.20.1` Mesh Orchestrator Command Handlers & Persistent Projection Registry.
 //!
 //! Commands:
 //! - `stratified_discover` / `STRATIFIED_DISCOVER`: two-stage Stage-1 categorical +
@@ -17,11 +17,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lazy_static::lazy_static;
-use log::debug;
+use log::{debug, warn};
+use redis::aio::MultiplexedConnection as AsyncConnection;
 use redis::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::constellation::Constellation;
 use crate::daemon::Command;
 use crate::horon_mesh::{
     load_or_generate_signing_seed, HoronTopologyProjection, MeshQueryParams, WhatIfMutation,
@@ -33,16 +35,27 @@ use super::types::{
 
 lazy_static! {
     static ref SIGNING_SEED: [u8; 32] = load_or_generate_signing_seed();
-    static ref PROJECTIONS: Mutex<HashMap<String, Arc<HoronTopologyProjection>>> =
+    static ref PROJECTIONS: Mutex<HashMap<(PathBuf, String), Arc<HoronTopologyProjection>>> =
         Mutex::new(HashMap::new());
 }
 
 static EPHEMERAL_HORON_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
 
-fn projection_dir() -> PathBuf {
+/// Resolve the persistent Horon topology directory:
+/// 1. `GNODE_HORON_DIR` environment variable (recommended in production `daemon.env`)
+/// 2. `./.gnode/horon` when the daemon's `.gnode` state directory already exists and is writable
+/// 3. Ephemeral process-scoped `TempDir` fallback (for isolated unit tests / dev runs)
+pub fn projection_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("GNODE_HORON_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir.trim());
+        }
+    }
+    let default_state_parent = PathBuf::from(".gnode");
+    if default_state_parent.is_dir() {
+        let candidate = default_state_parent.join("horon");
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            return candidate;
         }
     }
     EPHEMERAL_HORON_DIR
@@ -56,6 +69,10 @@ fn projection_dir() -> PathBuf {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(td.path(), std::fs::Permissions::from_mode(0o700));
             }
+            warn!(
+                "GNODE_HORON_DIR not set and .gnode/ unavailable; using ephemeral Horon topology dir {}",
+                td.path().display()
+            );
             td
         })
         .path()
@@ -64,8 +81,10 @@ fn projection_dir() -> PathBuf {
 
 /// Obtain (or lazily open) the persistent `HoronTopologyProjection` for `constellation_name`.
 pub fn projection_for(constellation_name: &str) -> Result<Arc<HoronTopologyProjection>, String> {
+    let dir = projection_dir();
+    let cache_key = (dir.clone(), constellation_name.to_string());
     let mut map = PROJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(constellation_name) {
+    if let Some(existing) = map.get(&cache_key) {
         return Ok(Arc::clone(existing));
     }
     let safe_name: String = constellation_name
@@ -78,11 +97,120 @@ pub fn projection_for(constellation_name: &str) -> Result<Arc<HoronTopologyProje
             }
         })
         .collect();
-    let path = projection_dir().join(format!("{}-topology.htt", safe_name));
+    let path = dir.join(format!("{}-topology.htt", safe_name));
     let origin = format!("gnode/{}/topology.htt", safe_name);
     let proj = Arc::new(HoronTopologyProjection::open(path, origin, *SIGNING_SEED)?);
-    map.insert(constellation_name.to_string(), Arc::clone(&proj));
+    map.insert(cache_key, Arc::clone(&proj));
     Ok(proj)
+}
+
+/// Remove the cached Horon projection for `constellation_name` (in the current
+/// `projection_dir()`) so its underlying `.htt` file handle and exclusive lock
+/// are released once any outstanding `Arc` references are dropped.
+pub fn evict_projection(constellation_name: &str) {
+    let dir = projection_dir();
+    let cache_key = (dir, constellation_name.to_string());
+    let mut map = PROJECTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&cache_key);
+}
+
+/// Sync (O(1) generation fast-path) and return the Horon projection for `c`.
+pub fn sync_constellation(
+    conn: &mut Connection,
+    c: &Constellation,
+) -> Result<Arc<HoronTopologyProjection>, String> {
+    let proj = projection_for(&c.name)?;
+    proj.sync_from_valkey(conn, &c.key())?;
+    Ok(proj)
+}
+
+/// Async twin of [`sync_constellation`].
+pub async fn sync_constellation_async(
+    conn: &mut AsyncConnection,
+    c: &Constellation,
+) -> Result<Arc<HoronTopologyProjection>, String> {
+    let proj = projection_for(&c.name)?;
+    proj.sync_from_valkey_async(conn, &c.key()).await?;
+    Ok(proj)
+}
+
+/// Push-sync newly registered/placed entities into the local Horon projection immediately
+/// after ValKey accepts the write. Never fails the already-committed ValKey write: on
+/// local I/O error, logs a warning and invalidates the sync cache so the next read reconciles.
+pub fn push_sync_after_register(
+    conn: &mut Connection,
+    c: &Constellation,
+    entity_ids: &[&str],
+    expected_gen_steps: u64,
+) {
+    match projection_for(&c.name) {
+        Ok(proj) => {
+            if let Err(e) = proj.push_sync_entities_from_valkey(
+                conn,
+                &c.key(),
+                entity_ids,
+                expected_gen_steps,
+            ) {
+                warn!("Horon push-sync after register ({}) failed: {}", c.name, e);
+                proj.invalidate_sync_cache();
+            }
+        }
+        Err(e) => warn!("Horon projection_for({}) unavailable for push-sync: {}", c.name, e),
+    }
+}
+
+/// Async twin of [`push_sync_after_register`].
+pub async fn push_sync_after_register_async(
+    conn: &mut AsyncConnection,
+    c: &Constellation,
+    entity_ids: &[&str],
+    expected_gen_steps: u64,
+) {
+    match projection_for(&c.name) {
+        Ok(proj) => {
+            if let Err(e) = proj
+                .push_sync_entities_from_valkey_async(conn, &c.key(), entity_ids, expected_gen_steps)
+                .await
+            {
+                warn!("Horon async push-sync after register ({}) failed: {}", c.name, e);
+                proj.invalidate_sync_cache();
+            }
+        }
+        Err(e) => warn!("Horon projection_for({}) unavailable for async push-sync: {}", c.name, e),
+    }
+}
+
+/// Push-remove a deregistered entity (and its cascaded placements) from the local Horon projection.
+pub fn push_sync_after_deregister(conn: &mut Connection, c: &Constellation, entity_id: &str) {
+    match projection_for(&c.name) {
+        Ok(proj) => {
+            if let Err(e) = proj.push_remove_entity_from_valkey(conn, &c.key(), entity_id) {
+                warn!("Horon push-remove after deregister ({}) failed: {}", c.name, e);
+                proj.invalidate_sync_cache();
+            }
+        }
+        Err(e) => warn!("Horon projection_for({}) unavailable for push-remove: {}", c.name, e),
+    }
+}
+
+/// Async twin of [`push_sync_after_deregister`].
+pub async fn push_sync_after_deregister_async(
+    conn: &mut AsyncConnection,
+    c: &Constellation,
+    entity_id: &str,
+) {
+    match projection_for(&c.name) {
+        Ok(proj) => {
+            if let Err(e) = proj
+                .push_remove_entity_from_valkey_async(conn, &c.key(), entity_id)
+                .await
+            {
+                warn!("Horon async push-remove after deregister ({}) failed: {}", c.name, e);
+                proj.invalidate_sync_cache();
+            }
+        }
+        Err(e) => warn!("Horon projection_for({}) unavailable for async push-remove: {}", c.name, e),
+    }
 }
 
 /// Register all Horon mesh orchestrator command handlers.

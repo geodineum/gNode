@@ -1,19 +1,19 @@
 #!lua name=gnode_topo
 
 --
--- gNode Unified Topology Functions (Stateless Persistence Layer)
+-- gNode Topology Bus Functions (ValKey Distributed Write & Consensus Layer)
 --
--- This module implements a STATELESS topology persistence layer where:
---   - Daemon computes: bucket_key, z_score using Q32.32 fixed-point arithmetic
---   - Lua stores: entities, edges, indexes in ValKey (single source of truth)
---   - No floating-point math in Lua - all computation done by Rust daemon
---
--- This architecture ensures:
---   - Multi-node determinism (Q32.32 guarantees identical bucket keys)
---   - Zero daemon state (crash recovery is instant)
---   - Single source of truth (ValKey holds everything)
---   - Lookup by id is O(1) (Hash/Set). GNODE_TOPO_QUERY is not: it costs the smallest candidate set among its
---     constraints (one index each) times the constraints, plus the result; never O(1) for a query that returns k.
+-- Clean split of responsibilities:
+--   - ValKey (`gnode_topo.lua`): distributed write/relay bus, atomic registration &
+--     placement (`GNODE_TOPO_REGISTER`, `GNODE_TOPO_PLACE`, `GNODE_TOPO_DEREGISTER`),
+--     monotonic generation counter (`GNODE_TOPO_GEN`), DAG edges (`phi`), shared
+--     weighted round-robin (`GNODE_TOPO_ROUTE`), in-flight tracking, REACH ACLs,
+--     and lease-held heartbeat health derivation (`GNODE_TOPO_HEALTH_DERIVE`).
+--   - Horon (`horon_mesh.rs` in persistent `GNODE_HORON_DIR`): the single deterministic
+--     Q64.64 geometric & capability discovery engine (`geometric_discover`,
+--     `stratified_discover`, `pareto_discover`, `topology_checkpoint`, `topology_what_if`).
+--     Duplicate Lua geometric querying/ordering (`GNODE_TOPO_QUERY`, `GNODE_TOPO_ORDER`)
+--     has been retired in favour of Horon.
 --
 -- ============================================================================
 -- FIELD ABBREVIATIONS (bandwidth optimization - every byte counts)
@@ -649,7 +649,7 @@ server.register_function{
         local entity_ids
         if ids_json == "*" then
             if server.call('HGET', topology_key .. ':meta', 'sv') == '5' then
-                return server.error_reply("A constellation is not scanned: use GNODE_TOPO_QUERY with a layer range")
+                return server.error_reply("A constellation is not scanned via GNODE_TOPO_GET_ENTITIES: use gNode's Horon discovery (geometric_discover / stratified_discover / pareto_discover)")
             end
             entity_ids = server.call('HKEYS', topology_key .. ':entities') or {}
         else
@@ -1373,142 +1373,10 @@ server.register_function{
     end
 }
 
--- A score against a ZRANGEBYSCORE bound pair as ValKey reads it: a number, -inf/+inf, '(' for exclusive.
-local function bound(b, is_lo)
-    b = tostring(b)
-    local excl = string.sub(b, 1, 1) == '('
-    if excl then b = string.sub(b, 2) end
-    local v
-    if b == '-inf' then v = -math.huge elseif b == '+inf' or b == 'inf' then v = math.huge else v = tonumber(b) end
-    return v, excl
-end
-local function in_bounds(score, lo, hi)
-    local s = tonumber(score); if not s then return false end
-    local l, lx = bound(lo, true); local h, hx = bound(hi, false)
-    if not l or not h then return false end
-    if (lx and s <= l) or (not lx and s < l) then return false end
-    if (hx and s >= h) or (not hx and s > h) then return false end
-    return true
-end
-
--- GNODE_TOPO_QUERY tk | layer_lo layer_hi filters_json [opts_json]
--- filters: { axes: { name: [lo, hi] }, facets: { name: [any-of] }, absent: [name] }; opts: { limit, private, own }
--- private: layer intervals [[lo, hi], ...] whose records only their own entity sees (a tenant's view: other tenants'
--- sites and apps); own: the entity asking. Applied before `limit`, so a tenant still gets `limit` records it may see.
--- absent: entities that declare none of these axes or colours (an entity whose shape lacks the axis declares none).
--- Planned: every constraint is an index, counted first (ZCOUNT for a range, SCARD per colour value); the smallest
--- drives and the others are one lookup per candidate; survivors decode. The layer range used to drive always, so a
--- narrow axis or colour still walked the whole layer (5.8 / 26 / 228 ms at 1k / 10k / 100k entities). Results keep
--- the layer index's order (layer score, then id) and `limit` takes the first ones in it, whichever index drove.
-server.register_function{
-    function_name = 'GNODE_TOPO_QUERY', flags = { 'no-writes' },
-    callback = function(keys, args)
-        if #keys < 1 or #args < 3 then return server.error_reply('GNODE_TOPO_QUERY tk | lo hi filters [opts]') end
-        local tk = keys[1]
-        local ok, filt = pcall(cjson.decode, args[3])
-        if not ok then return server.error_reply('filters must be JSON') end
-        local opts = {}
-        if args[4] and args[4] ~= '' then local ok2; ok2, opts = pcall(cjson.decode, args[4]); if not ok2 then return server.error_reply('opts must be JSON') end end
-        local limit = tonumber(opts.limit) or 0
-        local private = type(opts.private) == 'table' and #opts.private > 0 and opts.private or nil
-        local own = tostring(opts.own or '')
-        local lo, hi = args[1], args[2]
-        local facets = {}
-        for facet, vals in pairs(filt.facets or {}) do facets[facet] = type(vals) == 'table' and vals or { vals } end
-        -- Plan: the constraint with the fewest candidates drives.
-        local drive, drive_name, drive_n = 'layer', nil, server.call('ZCOUNT', tk .. ':ix:layer', lo, hi)
-        for axis, r in pairs(filt.axes or {}) do
-            local n = server.call('ZCOUNT', tk .. ':ix:' .. axis, r[1], r[2])
-            if n < drive_n then drive, drive_name, drive_n = 'axis', axis, n end
-        end
-        for facet, vals in pairs(facets) do
-            local n = 0
-            for _, v in ipairs(vals) do n = n + server.call('SCARD', tk .. ':c:' .. facet .. ':' .. v) end
-            if n < drive_n then drive, drive_name, drive_n = 'facet', facet, n end
-        end
-        local ids
-        local layer_of = {}
-        if drive == 'layer' and private then
-            local flat = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', lo, hi, 'WITHSCORES')
-            ids = {}
-            for i = 1, #flat, 2 do ids[#ids + 1] = flat[i]; layer_of[flat[i]] = flat[i + 1] end
-        elseif drive == 'layer' then
-            ids = server.call('ZRANGEBYSCORE', tk .. ':ix:layer', lo, hi)
-        elseif drive == 'axis' then
-            local r = filt.axes[drive_name]
-            ids = server.call('ZRANGEBYSCORE', tk .. ':ix:' .. drive_name, r[1], r[2])
-        else
-            local sets = {}
-            for _, v in ipairs(facets[drive_name]) do sets[#sets + 1] = tk .. ':c:' .. drive_name .. ':' .. v end
-            ids = #sets > 0 and server.call('SUNION', unpack(sets)) or {}
-        end
-        local keep = {}
-        for _, id in ipairs(ids) do
-            local pass = true
-            if drive ~= 'layer' then
-                local ls = server.call('ZSCORE', tk .. ':ix:layer', id)
-                if not ls or not in_bounds(ls, lo, hi) then pass = false else layer_of[id] = tonumber(ls) end
-            end
-            if pass and private and id ~= own then
-                for _, iv in ipairs(private) do
-                    if in_bounds(layer_of[id], iv[1], iv[2]) then pass = false; break end
-                end
-            end
-            if pass then
-                for axis, r in pairs(filt.axes or {}) do
-                    if not (drive == 'axis' and axis == drive_name) then
-                        local s = server.call('ZSCORE', tk .. ':ix:' .. axis, id)
-                        if not s or tonumber(s) < tonumber(r[1]) or tonumber(s) > tonumber(r[2]) then pass = false; break end
-                    end
-                end
-            end
-            if pass then
-                for facet, vals in pairs(facets) do
-                    if not (drive == 'facet' and facet == drive_name) then
-                        local any = false
-                        for _, v in ipairs(vals) do if server.call('SISMEMBER', tk .. ':c:' .. facet .. ':' .. v, id) == 1 then any = true; break end end
-                        if not any then pass = false; break end
-                    end
-                end
-            end
-            if pass and type(filt.absent) == 'table' and #filt.absent > 0 then
-                local r = load_record(tk, id)
-                if not r then pass = false else
-                    for _, name in ipairs(filt.absent) do
-                        if (r.q and r.q[name] ~= nil) or (r.c and r.c[name] ~= nil) then pass = false; break end
-                    end
-                end
-            end
-            if pass then
-                keep[#keep + 1] = id
-                -- In layer order already only when the layer drove; otherwise sort first, then cut.
-                if drive == 'layer' and limit > 0 and #keep >= limit then break end
-            end
-        end
-        if drive ~= 'layer' then
-            table.sort(keep, function(a, b)
-                if layer_of[a] ~= layer_of[b] then return layer_of[a] < layer_of[b] end
-                return a < b
-            end)
-            if limit > 0 and #keep > limit then for i = #keep, limit + 1, -1 do keep[i] = nil end end
-        end
-        local out = {}
-        if #keep > 0 then for _, r in ipairs(hmget_all(tk .. ':entities', keep)) do if r then out[#out + 1] = r end end end
-        return out
-    end
-}
-
--- GNODE_TOPO_ORDER tk | axis [limit offset desc] : ids ranked by one indexed axis, with scores.
-server.register_function{
-    function_name = 'GNODE_TOPO_ORDER', flags = { 'no-writes' },
-    callback = function(keys, args)
-        if #keys < 1 or #args < 1 then return server.error_reply('GNODE_TOPO_ORDER tk | axis [limit offset desc]') end
-        local limit, offset = tonumber(args[2]) or -1, tonumber(args[3]) or 0
-        local stop = limit > 0 and offset + limit - 1 or -1
-        if args[4] == 'desc' then return server.call('ZRANGE', keys[1] .. ':ix:' .. args[1], offset, stop, 'REV', 'WITHSCORES') end
-        return server.call('ZRANGE', keys[1] .. ':ix:' .. args[1], offset, stop, 'WITHSCORES')
-    end
-}
+-- GNODE_TOPO_QUERY and GNODE_TOPO_ORDER have been retired from ValKey Lua:
+-- all geometric, capability-facet, axis-range, stratified SLA, and Pareto
+-- discovery now runs deterministically on gNode's persistent Horon (.htt) engine
+-- (`horon_mesh.rs`), kept warm via push-sync on write and O(1) GNODE_TOPO_GEN checks.
 
 -- GNODE_TOPO_ROUTE tk | service : exact weighted round-robin from one shared counter.
 -- Smooth weighted order within a cycle (deterministic from the ring order); weight 0 = standby.

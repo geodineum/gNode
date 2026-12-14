@@ -23,10 +23,14 @@ runs the work (native handlers or ValKey Lua functions), and writes the response
 back to a polling key. Because every request carries its own routing and identity
 fields, one daemon serves many tenants and environments at once.
 
-All state lives in ValKey - topology, service registry, reach labels and denies, telemetry.
-The daemon process holds no durable state of its own: restart it and it
-rediscovers everything from ValKey. It exposes no HTTP surface; the wire is RESP3
-over ValKey (port 47445), and the protocol is the contract.
+All authoritative cluster state lives in ValKey - topology records, service registry,
+DAG edges, placement rings, reach labels and denies, telemetry. On top of that
+distributed write/relay bus, each daemon maintains a persistent local **Horon**
+`.htt` topology projection (`GNODE_HORON_DIR`, push-synced on register, deregister,
+placement, and health derivation, with O(1) ValKey generation checks on reads).
+Restart the daemon (or wipe `GNODE_HORON_DIR`) and it seamlessly hydrates from disk
+or reconciles from ValKey. It exposes no HTTP surface; the wire is RESP3 over ValKey
+(port 47445), and the protocol is the contract.
 
 ## Public build surface
 
@@ -55,9 +59,20 @@ Most PHP callers never touch the wire at all - they use the reference client,
 
 ## Capabilities
 
-- **One topology** - a constellation has one topology, `{<c>}:gnode:constellation`:
-  nodes, components, sites, apps, daemons and their placements, declared by name
-  and encoded by the daemon. Services are found by facet and axis range.
+- **One topology (ValKey bus + Horon discovery engine)** - a constellation has one
+  topology, `{<c>}:gnode:constellation`: nodes, components, sites, apps, daemons
+  and their placements, declared by name and encoded by the daemon. ValKey owns
+  distributed writes, DAG edges, weighted round-robin rings, and fail-closed REACH;
+  the daemon's persistent **Horon** `.htt` projection (`GNODE_HORON_DIR`) owns all
+  geometric discovery and ranking:
+  - `geometric_discover` — find-by-capability (multi-valued `facets` any-of + AND),
+    closed Q0.48 intervals across all 24 schema ordered `axes`, `layer` ranges,
+    `absent` exclusion, strict pre-limit tenant isolation, and deterministic
+    SHA3-256 `QueryReceipt`.
+  - `stratified_discover` & `pareto_discover` — two-stage Q64.64 asymmetric
+    shortfall ranking and exact multi-objective Pareto non-dominated frontiers.
+  - `topology_checkpoint` & `topology_what_if` — Ed25519 C2SP-style signed
+    checkpoints for zero-credential edge mirrors and dry-run routing simulation.
 - **Inter-service routing** - a command tagged with a relay target is resolved,
   permission-checked, optionally format-translated, and forwarded to the target's
   stream, so the sender needs no ACL on the target's keyspace.

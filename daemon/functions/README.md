@@ -1,6 +1,6 @@
 # gNode ValKey Functions
 
-This directory contains 23 Lua function libraries (211 functions) loaded into ValKey
+This directory contains 23 Lua function libraries (210 functions) loaded into ValKey
 via `./scripts/load-valkey-functions.sh`. Functions are first-class ValKey artifacts:
 persisted, replicated, and callable via `FCALL` from any language.
 
@@ -22,7 +22,7 @@ directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
 |---------|-----------|---------|
 | `gnode_core` | 9 | Core utilities |
 | `gnode_utils` | 8 | Key building, metrics, validation |
-| `gnode_hash` | 7 | Hash field operations |
+| `gnode_hash` | 8 | Hash field operations |
 | `gnode_lock` | 4 | Distributed locking |
 | `gnode_transaction` | 5 | Atomic multi-key operations |
 
@@ -30,7 +30,7 @@ directories registered via `GNODE_EXT_<NAME>_PATH` or `GNODE_EXT_DIR`
 | Library | Functions | Purpose |
 |---------|-----------|---------|
 | `gnode_topology` | 1 | Published schema reader (`GNODE_SCHEMA_GET`) |
-| `gnode_topo` | 29 | The one topology: entities, indexes, edges, placements, routing, reach |
+| `gnode_topo` | 27 | The one topology distributed bus: entities, edges, placements, routing, reach (geometric queries run in daemon Horon) |
 | `gnode_node` | 12 | Node registration + metrics |
 | `gnode_site` | 13 | Site management + discovery |
 

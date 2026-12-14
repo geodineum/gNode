@@ -1,25 +1,34 @@
-//! Native `horon 0.19.0` Topology Projection & Verifiable Mesh Orchestrator.
+//! Native `horon 0.20.1` Topology Engine & Verifiable Mesh Orchestrator.
 //!
 //! Projects `gNode`'s constellation topology into a local, durable, crash-safe
-//! Horon `.htt` file (`topology.htt`) backed by `g_math::fixed_point::Q64_64`
-//! deterministic fixed-point arithmetic — zero floating-point drift across
-//! `x86_64`, `aarch64`, and `wasm32`.
+//! Horon `.htt` file (`topology.htt`, configured via `GNODE_HORON_DIR`) backed
+//! by `g_math::fixed_point::Q64_64` deterministic fixed-point arithmetic — zero
+//! floating-point drift across `x86_64`, `aarch64`, and `wasm32`.
 //!
-//! Unlocks four capabilities previously impossible in ValKey-only dispatch:
-//! 1. **Two-Stage Stratified Discovery** (`stratified_discover`): exact Stage-1
+//! ValKey serves as the distributed write, relay, heartbeat, and consensus bus
+//! (`GNODE_TOPO_REGISTER`, `GNODE_TOPO_PLACE`, `GNODE_TOPO_DEREGISTER`,
+//! `GNODE_TOPO_HEALTH_DERIVE`, `GNODE_TOPO_ROUTE`, `GNODE_TOPO_CAN_REACH`).
+//! Horon is the single deterministic geometric & capability discovery engine:
+//! 1. **One-Topology Capability & Axis Discovery** (`geometric_discover`,
+//!    `geometric_discover_range`, `discover_with_endpoints`, capability relay
+//!    `_rt`): layer intervals, multi-valued capability facets (any-of / AND),
+//!    exact Q48 ordered axis ranges across all 24 schema axes, `absent`
+//!    filtering, strict tenant visibility isolation, deterministic `(layer, id)`
+//!    ordering, and replayable SHA3-256 receipts.
+//! 2. **Two-Stage Stratified Discovery** (`stratified_discover`): exact Stage-1
 //!    categorical predicates (`region`, `tee`, `model_family`, `domain`, `shape`)
 //!    followed by Stage-2 Q64.64 asymmetric shortfall SLA ranking with replayable
 //!    SHA3-256 [`QueryReceipt`]s and strict tenant visibility filtering.
-//! 2. **Exact Multi-Objective Pareto Frontiers** (`pareto_discover`): returns
+//! 3. **Exact Multi-Objective Pareto Frontiers** (`pareto_discover`): returns
 //!    the non-dominated SLA frontier (e.g. latency vs. cost vs. VRAM) with a
 //!    verifiable SHA3-256 receipt — no arbitrary scalar weights required.
-//! 3. **Signed Zero-Credential Mirror Checkpoints** (`topology_checkpoint`):
+//! 4. **Signed Zero-Credential Mirror Checkpoints** (`topology_checkpoint`):
 //!    compacts and seals an epoch, verifies integrity via `Horon::fsck()`, and
 //!    emits a C2SP-style Ed25519 [`SignedCheckpoint`] + `X-Horon-Signature` so
 //!    edge/worker/inference nodes can pull local mirrors via
 //!    `HoronPuller::with_ed25519_key` with zero ValKey credentials and persistent
 //!    anti-rollback watermarking.
-//! 4. **Speculative What-If Simulation** (`topology_what_if`): clones the live
+//! 5. **Speculative What-If Simulation** (`topology_what_if`): clones the live
 //!    `.htt` projection into an isolated scratch file, applies hypothetical node
 //!    drains, load spikes, or new placements, and returns the exact routing diff
 //!    and receipts without mutating live state.
@@ -38,6 +47,7 @@ use horon::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sha3::Sha3_256;
 
 /// Hard DoS bounds on caller-supplied stratified/Pareto queries.
 const MAX_QUERY_FILTERS: usize = 64;
@@ -234,6 +244,30 @@ pub struct MeshEntity {
     /// Optional host node ID (for placements).
     #[serde(default)]
     pub on: Option<String>,
+    /// Exact one-topology layer code (`ly`, Q0.48 integer).
+    #[serde(default)]
+    pub layer_code: Option<u64>,
+    /// Monotonic registration order (`ro`) allocated once by ValKey.
+    #[serde(default)]
+    pub registered_order: Option<u64>,
+    /// Multi-valued capability colours (`c`: facet_name -> declared words).
+    #[serde(default)]
+    pub colours: BTreeMap<String, Vec<String>>,
+    /// Exact Q0.48 integer scores for all declared/derived ordered axes (`q`).
+    #[serde(default)]
+    pub ordered_scores: BTreeMap<String, u64>,
+    /// Full structured metadata JSON (`m`), preserving arrays/objects for wire parity.
+    #[serde(default = "default_json_object")]
+    pub raw_metadata: Value,
+    /// Derived display health (`pd[17]`), if present.
+    #[serde(default)]
+    pub health_display: Option<f64>,
+    /// Derived display load (`pd[16]`), if present.
+    #[serde(default)]
+    pub load_display: Option<f64>,
+    /// Authoritative ValKey JSON entity record, retained for exact internal parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_record: Option<Value>,
 }
 
 fn default_shape() -> String {
@@ -242,6 +276,32 @@ fn default_shape() -> String {
 
 fn default_env() -> String {
     "production".to_string()
+}
+
+impl Default for MeshEntity {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            shape: default_shape(),
+            environment: default_env(),
+            metadata: BTreeMap::new(),
+            axes: BTreeMap::new(),
+            of: None,
+            on: None,
+            layer_code: None,
+            registered_order: None,
+            colours: BTreeMap::new(),
+            ordered_scores: BTreeMap::new(),
+            raw_metadata: default_json_object(),
+            health_display: None,
+            load_display: None,
+            raw_record: None,
+        }
+    }
+}
+
+fn default_json_object() -> Value {
+    json!({})
 }
 
 impl MeshEntity {
@@ -390,6 +450,63 @@ impl MeshEntity {
             }
         }
 
+        let layer_code = record
+            .get("ly")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                record
+                    .get("q")
+                    .and_then(|q| q.get("layer"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .or_else(|| crate::topology_schema::layer_code(&shape).ok());
+
+        let registered_order = record.get("ro").and_then(Value::as_u64);
+
+        let mut colours: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(c) = record.get("c").and_then(Value::as_object) {
+            for (k, v) in c {
+                let words: Vec<String> = match v {
+                    Value::String(s) => vec![s.clone()],
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !words.is_empty() {
+                    colours.insert(k.clone(), words);
+                }
+            }
+        }
+
+        let mut ordered_scores: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(q) = record.get("q").and_then(Value::as_object) {
+            for (k, v) in q {
+                let parsed_score = v
+                    .as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()));
+                if let Some(s) = parsed_score {
+                    ordered_scores.insert(k.clone(), s);
+                }
+            }
+        }
+        if let Some(ly) = layer_code {
+            ordered_scores.entry("layer".to_string()).or_insert(ly);
+        }
+
+        let raw_metadata = record
+            .get("m")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let pd = record.get("pd").and_then(Value::as_array);
+        let load_display = pd.and_then(|a| a.get(16)).and_then(Value::as_f64);
+        let health_display = pd.and_then(|a| a.get(17)).and_then(Value::as_f64);
+
         Self {
             id: id.to_string(),
             shape,
@@ -398,7 +515,154 @@ impl MeshEntity {
             axes,
             of,
             on,
+            layer_code,
+            registered_order,
+            colours,
+            ordered_scores,
+            raw_metadata,
+            health_display,
+            load_display,
+            raw_record: Some(record.clone()),
         }
+    }
+
+    /// Effective one-topology layer code (`ly`), derived from `shape` when unset.
+    pub fn effective_layer_code(&self) -> u64 {
+        self.layer_code
+            .or_else(|| self.ordered_scores.get("layer").copied())
+            .or_else(|| crate::topology_schema::layer_code(&self.shape).ok())
+            .unwrap_or(0)
+    }
+
+    /// Structured colour map (`{facet: [words...]}`) for `geometric_discover` wire parity.
+    pub fn colour_json(&self) -> Value {
+        if let Some(c) = self.raw_record.as_ref().and_then(|r| r.get("c")) {
+            if c.is_object() {
+                return c.clone();
+            }
+        }
+        if !self.colours.is_empty() {
+            return serde_json::to_value(&self.colours).unwrap_or_else(|_| json!({}));
+        }
+        json!({})
+    }
+
+    /// Structured metadata object for `geometric_discover` wire parity.
+    pub fn metadata_json(&self) -> Value {
+        if let Some(m) = self.raw_record.as_ref().and_then(|r| r.get("m")) {
+            if m.is_object() {
+                return m.clone();
+            }
+        }
+        if self.raw_metadata.is_object()
+            && !self
+                .raw_metadata
+                .as_object()
+                .map(|o| o.is_empty())
+                .unwrap_or(true)
+        {
+            return self.raw_metadata.clone();
+        }
+        let mut obj = serde_json::Map::new();
+        for (k, v) in &self.metadata {
+            if matches!(
+                k.as_str(),
+                "id" | "shape" | "environment" | "owner" | "visibility" | "of" | "on"
+            ) || k.contains(':')
+            {
+                continue;
+            }
+            obj.insert(k.clone(), json!(v));
+        }
+        Value::Object(obj)
+    }
+
+    /// Exact ValKey-compatible record JSON (`{id, sh, env, ly, ro, c, q, m, pd, ...}`).
+    pub fn to_record_json(&self) -> Value {
+        if let Some(ref rec) = self.raw_record {
+            return rec.clone();
+        }
+        let mut q = serde_json::Map::new();
+        for (k, v) in &self.ordered_scores {
+            q.insert(k.clone(), json!(v.to_string()));
+        }
+        let mut pd = vec![Value::from(0.0); 24];
+        if let Some(l) = self.load_display {
+            pd[16] = json!(l);
+        }
+        if let Some(h) = self.health_display {
+            pd[17] = json!(h);
+        }
+        let mut rec = json!({
+            "id": self.id,
+            "sh": self.shape,
+            "env": self.environment,
+            "ly": self.effective_layer_code(),
+            "ro": self.registered_order.unwrap_or(0),
+            "c": self.colour_json(),
+            "q": Value::Object(q),
+            "m": self.metadata_json(),
+            "pd": pd,
+        });
+        if let Some(ref of_id) = self.of {
+            rec["of"] = json!(of_id);
+        }
+        if let Some(ref on_node) = self.on {
+            rec["on"] = json!(on_node);
+        }
+        rec
+    }
+
+    /// Tenant visibility tag (`"public"` or `"tenant:<owner>"`).
+    pub fn visibility(&self) -> String {
+        if let Some(vis) = self.metadata.get("visibility") {
+            return vis.clone();
+        }
+        if TENANT_PRIVATE_SHAPES.contains(&self.shape.as_str()) {
+            format!("tenant:{}", self.id)
+        } else {
+            "public".to_string()
+        }
+    }
+
+    /// True if `caller_site_id` is permitted to see this entity.
+    pub fn visible_to(&self, caller_site_id: &str) -> bool {
+        if is_operator_caller(caller_site_id) {
+            return true;
+        }
+        let vis = self.visibility();
+        vis == "public" || vis == format!("tenant:{}", caller_site_id)
+    }
+
+    /// True if this entity declares `facet` with any word in `want_words`.
+    pub fn matches_facet(&self, facet: &str, want_words: &[String]) -> bool {
+        if want_words.is_empty() {
+            return false;
+        }
+        if let Some(words) = self.colours.get(facet) {
+            return want_words.iter().any(|w| words.iter().any(|ew| ew == w));
+        }
+        // Fallback for standalone/synthetic MeshEntities populated only via `metadata`.
+        for w in want_words {
+            if self
+                .metadata
+                .get(&format!("{}:{}", facet, w))
+                .is_some_and(|v| v == "true")
+            {
+                return true;
+            }
+        }
+        if let Some(raw) = self.metadata.get(facet) {
+            return raw
+                .split(',')
+                .any(|tok| want_words.iter().any(|w| w == tok));
+        }
+        false
+    }
+
+    /// True if this entity declares `axis_or_colour` on any ordered axis or colour facet.
+    pub fn declares_axis_or_colour(&self, name: &str) -> bool {
+        self.ordered_scores.contains_key(name) || self.colours.contains_key(name)
     }
 
     /// Encode the 20-dim Horon semantic coordinate buffer (dims `0..12` = 0, dims `12..20` = Q64.64 LE).
@@ -658,6 +922,75 @@ pub enum WhatIfMutation {
     Upsert { entity: MeshEntity },
 }
 
+/// One-topology capability & axis discovery query executed directly by Horon.
+///
+/// Mirrors the full `one_topology` contract (layer interval, multi-valued capability
+/// facets with any-of per facet and AND across facets, closed Q0.48 ranges on any
+/// schema ordered axis, `absent` exclusion, strict tenant isolation, deterministic
+/// `(layer_code, id)` ordering, `limit`, and a replayable SHA3-256 receipt).
+#[derive(Debug, Clone)]
+pub struct OneTopologyQuery {
+    pub layer: String,
+    pub layer_lo: u64,
+    pub layer_hi: u64,
+    pub facets: BTreeMap<String, Vec<String>>,
+    pub axes: BTreeMap<String, (u64, u64)>,
+    pub absent: Vec<String>,
+    pub limit: usize,
+}
+
+impl OneTopologyQuery {
+    /// Build a `OneTopologyQuery` from a layer key and `constellation::Filters`.
+    pub fn from_filters(
+        layer: &str,
+        filters: &crate::constellation::Filters,
+        limit: usize,
+    ) -> Result<Self, String> {
+        let (layer_lo, layer_hi) = crate::topology_schema::layer_interval(layer)?;
+        let mut axes = BTreeMap::new();
+        for (axis, [lo_s, hi_s]) in &filters.axes {
+            let lo = lo_s
+                .parse::<u64>()
+                .map_err(|_| format!("invalid lower bound {:?} for axis {}", lo_s, axis))?;
+            let hi = hi_s
+                .parse::<u64>()
+                .map_err(|_| format!("invalid upper bound {:?} for axis {}", hi_s, axis))?;
+            axes.insert(axis.clone(), (lo, hi));
+        }
+        Ok(Self {
+            layer: layer.to_string(),
+            layer_lo,
+            layer_hi,
+            facets: filters.facets.clone(),
+            axes,
+            absent: filters.absent.clone(),
+            limit,
+        })
+    }
+}
+
+/// One matched entity from [`HoronTopologyProjection::discover_one_topology`].
+#[derive(Debug, Clone)]
+pub struct OneTopologyMatch {
+    pub entity: MeshEntity,
+    pub record: Value,
+}
+
+/// Result of [`HoronTopologyProjection::discover_one_topology`] with deterministic receipt.
+#[derive(Debug, Clone)]
+pub struct OneTopologyDiscoveryResult {
+    pub matches: Vec<OneTopologyMatch>,
+    pub receipt: Value,
+}
+
+/// O(1) ValKey constellation watermark read via a single `HMGET {tk}:meta gen ec ro`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncWatermark {
+    gen: u64,
+    ec: u64,
+    ro: u64,
+}
+
 /// Result of exporting a signed C2SP-style topology checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopologyCheckpointBundle {
@@ -678,6 +1011,8 @@ pub struct HoronTopologyProjection {
     path: PathBuf,
     origin: String,
     horon: Mutex<Horon>,
+    entity_cache: Mutex<BTreeMap<String, MeshEntity>>,
+    last_valkey_watermark: Mutex<Option<SyncWatermark>>,
     last_valkey_digest: Mutex<Option<[u8; 32]>>,
     signing_seed: [u8; 32],
 }
@@ -685,6 +1020,9 @@ pub struct HoronTopologyProjection {
 impl HoronTopologyProjection {
     /// Open or create a Horon topology projection at `path` with the given Ed25519
     /// checkpoint signing seed (32 bytes).
+    ///
+    /// If `path` already exists on disk (persistent `GNODE_HORON_DIR`), hydrates the
+    /// in-memory entity mirror directly from the durable `.htt` cartridge.
     pub fn open(
         path: impl AsRef<Path>,
         origin: impl Into<String>,
@@ -700,14 +1038,32 @@ impl HoronTopologyProjection {
         let cfg = HoronConfig {
             semantic_dims: MESH_SEMANTIC_DIMS as u8,
             auto_compact_threshold: 0,
+            wal_batch_size: 4096,
             ..HoronConfig::default()
         };
         let horon = Horon::open_with_config(&path, cfg)
             .map_err(|e| format!("failed to open Horon topology {:?}: {}", path, e))?;
+
+        let mut cache = BTreeMap::new();
+        if let Ok(keys) = horon.list("/entities") {
+            for key in keys {
+                if horon.is_auto_directory(&key) {
+                    continue;
+                }
+                if let Ok(bytes) = horon.get(&key) {
+                    if let Ok(entity) = serde_json::from_slice::<MeshEntity>(&bytes) {
+                        cache.insert(entity.id.clone(), entity);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             path,
             origin: origin.into(),
             horon: Mutex::new(horon),
+            entity_cache: Mutex::new(cache),
+            last_valkey_watermark: Mutex::new(None),
             last_valkey_digest: Mutex::new(None),
             signing_seed,
         })
@@ -718,6 +1074,34 @@ impl HoronTopologyProjection {
         &self.path
     }
 
+    /// Number of entities currently projected in `topology.htt`.
+    pub fn entity_count(&self) -> usize {
+        self.entity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Last ValKey generation watermark confirmed synced, if any.
+    pub fn last_synced_gen(&self) -> Option<u64> {
+        self.last_valkey_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|w| w.gen)
+    }
+
+    /// Force the next read to reconcile against ValKey.
+    pub fn invalidate_sync_cache(&self) {
+        *self
+            .last_valkey_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .last_valkey_digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Return the 32-byte Ed25519 verifying key corresponding to `signing_seed`.
     pub fn public_key_bytes(&self) -> [u8; 32] {
         SigningKey::from_bytes(&self.signing_seed)
@@ -725,10 +1109,44 @@ impl HoronTopologyProjection {
             .to_bytes()
     }
 
-    /// Upsert a single entity into `topology.htt`.
+    /// Upsert a single entity into `topology.htt` and its in-memory mirror.
     pub fn upsert_entity(&self, entity: &MeshEntity) -> Result<(), String> {
         let guard = self.horon.lock().unwrap_or_else(|e| e.into_inner());
-        upsert_entity_into(&guard, entity)
+        upsert_entity_into(&guard, entity)?;
+        let _ = guard.flush();
+        drop(guard);
+        self.entity_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(entity.id.clone(), entity.clone());
+        Ok(())
+    }
+
+    /// Remove an entity (and any child placements whose `of == id`) from `topology.htt`.
+    pub fn remove_entity(&self, entity_id: &str) -> Result<usize, String> {
+        let mut to_remove = vec![entity_id.to_string()];
+        {
+            let cache = self.entity_cache.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, e) in cache.iter() {
+                if e.of.as_deref() == Some(entity_id) && id != entity_id {
+                    to_remove.push(id.clone());
+                }
+            }
+        }
+        let guard = self.horon.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &to_remove {
+            let _ = guard.remove(&MeshEntity::horon_key(id));
+        }
+        let _ = guard.flush();
+        drop(guard);
+        let mut cache = self.entity_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        for id in &to_remove {
+            if cache.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Synchronize the `.htt` projection to match `entities` exactly (upserting current
@@ -753,23 +1171,24 @@ impl HoronTopologyProjection {
         for entity in entities {
             upsert_entity_into(&guard, entity)?;
         }
+        let _ = guard.flush();
+        drop(guard);
+
+        let mut cache = self.entity_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        for entity in entities {
+            cache.insert(entity.id.clone(), entity.clone());
+        }
         Ok(entities.len())
     }
 
-    /// Synchronize the `.htt` projection directly from ValKey's `{tk}:entities` hash.
-    ///
-    /// Computes a canonical SHA-256 digest of the sorted `(id, raw_json)` snapshot
-    /// first so unchanged constellations incur **zero** WAL writes on repeated queries.
-    pub fn sync_from_valkey(
+    /// Internal helper: apply a ValKey `HGETALL {tk}:entities` snapshot + optional watermark.
+    fn apply_valkey_snapshot(
         &self,
-        conn: &mut redis::Connection,
         topology_key: &str,
+        raw_map: HashMap<String, String>,
+        watermark: Option<SyncWatermark>,
     ) -> Result<usize, String> {
-        let raw_map: HashMap<String, String> = redis::cmd("HGETALL")
-            .arg(format!("{}:entities", topology_key))
-            .query(conn)
-            .map_err(|e| format!("failed to read {}:entities from ValKey: {}", topology_key, e))?;
-
         let mut sorted_raw: Vec<(&String, &String)> = raw_map.iter().collect();
         sorted_raw.sort_by(|a, b| a.0.cmp(b.0));
         let mut hasher = Sha256::new();
@@ -789,6 +1208,14 @@ impl HoronTopologyProjection {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if *prev == Some(digest) {
+                if let Some(wm) = watermark {
+                    if wm.gen > 0 {
+                        *self
+                            .last_valkey_watermark
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(wm);
+                    }
+                }
                 return Ok(raw_map.len());
             }
         }
@@ -814,7 +1241,361 @@ impl HoronTopologyProjection {
             .last_valkey_digest
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(digest);
+        *self
+            .last_valkey_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = watermark.filter(|w| w.gen > 0);
         Ok(count)
+    }
+
+    /// Synchronize the `.htt` projection from ValKey with an O(1) generation fast-path.
+    ///
+    /// Reads `HMGET {tk}:meta gen ec ro` first: when the generation watermark matches
+    /// (warm from push-sync or a prior query), returns immediately with zero `HGETALL`
+    /// traffic and zero WAL writes. Otherwise reconciles `{tk}:entities` cleanly.
+    pub fn sync_from_valkey(
+        &self,
+        conn: &mut redis::Connection,
+        topology_key: &str,
+    ) -> Result<usize, String> {
+        let watermark = read_valkey_watermark(conn, topology_key);
+        if let Some(wm) = watermark {
+            if wm.gen > 0 {
+                let prev = *self
+                    .last_valkey_watermark
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if prev == Some(wm) {
+                    return Ok(self.entity_count());
+                }
+            }
+        }
+        let raw_map: HashMap<String, String> = redis::cmd("HGETALL")
+            .arg(format!("{}:entities", topology_key))
+            .query(conn)
+            .map_err(|e| format!("failed to read {}:entities from ValKey: {}", topology_key, e))?;
+        self.apply_valkey_snapshot(topology_key, raw_map, watermark)
+    }
+
+    /// Async twin of [`Self::sync_from_valkey`] for Tokio concurrent-lane handlers.
+    pub async fn sync_from_valkey_async(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        topology_key: &str,
+    ) -> Result<usize, String> {
+        let watermark = read_valkey_watermark_async(conn, topology_key).await;
+        if let Some(wm) = watermark {
+            if wm.gen > 0 {
+                let prev = *self
+                    .last_valkey_watermark
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if prev == Some(wm) {
+                    return Ok(self.entity_count());
+                }
+            }
+        }
+        let raw_map: HashMap<String, String> = redis::cmd("HGETALL")
+            .arg(format!("{}:entities", topology_key))
+            .query_async(conn)
+            .await
+            .map_err(|e| format!("failed to read {}:entities from ValKey: {}", topology_key, e))?;
+        self.apply_valkey_snapshot(topology_key, raw_map, watermark)
+    }
+
+    /// Push-sync a single entity (and optional placement) right after a local ValKey write.
+    ///
+    /// Advances the O(1) generation watermark ONLY if the ValKey generation stepped by the
+    /// exact number of pushed entities (`gen == prev_gen + expected_gen_steps`); if another
+    /// node interleaved a write, leaves the watermark unset so the next read reconciles
+    /// both nodes' changes cleanly.
+    pub fn push_sync_entities_from_valkey(
+        &self,
+        conn: &mut redis::Connection,
+        topology_key: &str,
+        entity_ids: &[&str],
+        expected_gen_steps: u64,
+    ) -> Result<(), String> {
+        let ent_key = format!("{}:entities", topology_key);
+        for &id in entity_ids {
+            let raw: Option<String> = redis::cmd("HGET")
+                .arg(&ent_key)
+                .arg(id)
+                .query(conn)
+                .map_err(|e| format!("push-sync HGET {} failed: {}", id, e))?;
+            if let Some(json_str) = raw {
+                if let Ok(rec) = serde_json::from_str::<Value>(&json_str) {
+                    let parent_shape = rec
+                        .get("of")
+                        .and_then(Value::as_str)
+                        .and_then(|of_id| {
+                            redis::cmd("HGET")
+                                .arg(&ent_key)
+                                .arg(of_id)
+                                .query::<Option<String>>(conn)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                        .and_then(|v| v.get("sh").and_then(Value::as_str).map(str::to_string));
+                    let entity =
+                        MeshEntity::from_valkey_record(id, &rec, parent_shape.as_deref());
+                    self.upsert_entity(&entity)?;
+                }
+            }
+        }
+        let wm = read_valkey_watermark(conn, topology_key);
+        self.advance_watermark_after_push(wm, expected_gen_steps);
+        Ok(())
+    }
+
+    /// Async twin of [`Self::push_sync_entities_from_valkey`].
+    pub async fn push_sync_entities_from_valkey_async(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        topology_key: &str,
+        entity_ids: &[&str],
+        expected_gen_steps: u64,
+    ) -> Result<(), String> {
+        let ent_key = format!("{}:entities", topology_key);
+        for &id in entity_ids {
+            let raw: Option<String> = redis::cmd("HGET")
+                .arg(&ent_key)
+                .arg(id)
+                .query_async(conn)
+                .await
+                .map_err(|e| format!("push-sync HGET {} failed: {}", id, e))?;
+            if let Some(json_str) = raw {
+                if let Ok(rec) = serde_json::from_str::<Value>(&json_str) {
+                    let parent_shape = if let Some(of_id) = rec.get("of").and_then(Value::as_str) {
+                        redis::cmd("HGET")
+                            .arg(&ent_key)
+                            .arg(of_id)
+                            .query_async::<Option<String>>(conn)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .and_then(|v| v.get("sh").and_then(Value::as_str).map(str::to_string))
+                    } else {
+                        None
+                    };
+                    let entity =
+                        MeshEntity::from_valkey_record(id, &rec, parent_shape.as_deref());
+                    self.upsert_entity(&entity)?;
+                }
+            }
+        }
+        let wm = read_valkey_watermark_async(conn, topology_key).await;
+        self.advance_watermark_after_push(wm, expected_gen_steps);
+        Ok(())
+    }
+
+    /// Push-remove a deregistered entity (and its child placements) right after ValKey delete.
+    pub fn push_remove_entity_from_valkey(
+        &self,
+        conn: &mut redis::Connection,
+        topology_key: &str,
+        entity_id: &str,
+    ) -> Result<(), String> {
+        self.remove_entity(entity_id)?;
+        let wm = read_valkey_watermark(conn, topology_key);
+        self.advance_watermark_after_push(wm, 1);
+        Ok(())
+    }
+
+    /// Async twin of [`Self::push_remove_entity_from_valkey`].
+    pub async fn push_remove_entity_from_valkey_async(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        topology_key: &str,
+        entity_id: &str,
+    ) -> Result<(), String> {
+        self.remove_entity(entity_id)?;
+        let wm = read_valkey_watermark_async(conn, topology_key).await;
+        self.advance_watermark_after_push(wm, 1);
+        Ok(())
+    }
+
+    fn advance_watermark_after_push(&self, new_wm: Option<SyncWatermark>, expected_steps: u64) {
+        let mut wm_guard = self
+            .last_valkey_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut digest_guard = self
+            .last_valkey_digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *digest_guard = None;
+        match (*wm_guard, new_wm) {
+            (Some(prev), Some(next))
+                if next.gen > 0
+                    && expected_steps > 0
+                    && next.gen <= prev.gen.saturating_add(expected_steps)
+                    && next.gen >= prev.gen =>
+            {
+                *wm_guard = Some(next);
+            }
+            _ => {
+                *wm_guard = None;
+            }
+        }
+    }
+
+    /// Execute a full one-topology capability & axis discovery query directly on Horon.
+    ///
+    /// Enforces strict tenant isolation BEFORE `limit` and BEFORE SHA3-256 receipt hashing.
+    /// Guarantees exact parity with all original capability/facet/axis/absent semantics
+    /// and deterministic `(layer_code asc, id asc)` ordering.
+    pub fn discover_one_topology(
+        &self,
+        caller_site_id: &str,
+        query: &OneTopologyQuery,
+    ) -> Result<OneTopologyDiscoveryResult, String> {
+        let cache = self.entity_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates_scanned = cache.len();
+
+        let mut visible_ids: Vec<&str> = Vec::new();
+        let mut matched: Vec<(&MeshEntity, u64)> = Vec::new();
+
+        for entity in cache.values() {
+            // 1. Strict tenant visibility gate BEFORE any filtering or hashing.
+            if !entity.visible_to(caller_site_id) {
+                continue;
+            }
+            visible_ids.push(entity.id.as_str());
+
+            // 2. Layer interval check (exact Q0.48 integer bounds).
+            let ly = entity.effective_layer_code();
+            if ly < query.layer_lo || ly > query.layer_hi {
+                continue;
+            }
+
+            // 3. Ordered axis closed intervals `[lo, hi]` across all 24 schema axes.
+            let mut pass = true;
+            for (axis, &(lo, hi)) in &query.axes {
+                match entity.ordered_scores.get(axis) {
+                    Some(&s) if s >= lo && s <= hi => {}
+                    _ => {
+                        pass = false;
+                        break;
+                    }
+                }
+            }
+            if !pass {
+                continue;
+            }
+
+            // 4. Multi-valued capability facets (any-of per facet, AND across facets).
+            for (facet, words) in &query.facets {
+                if !entity.matches_facet(facet, words) {
+                    pass = false;
+                    break;
+                }
+            }
+            if !pass {
+                continue;
+            }
+
+            // 5. Absent exclusion (entity declares none of the named axes or colours).
+            for name in &query.absent {
+                if entity.declares_axis_or_colour(name) {
+                    pass = false;
+                    break;
+                }
+            }
+            if !pass {
+                continue;
+            }
+
+            matched.push((entity, ly));
+        }
+
+        // Deterministic ordering: layer_code ascending, then entity id ascending.
+        matched.sort_by(|(a, la), (b, lb)| la.cmp(lb).then_with(|| a.id.cmp(&b.id)));
+        let total_before_limit = matched.len();
+        if query.limit > 0 && matched.len() > query.limit {
+            matched.truncate(query.limit);
+        }
+
+        let matches: Vec<OneTopologyMatch> = matched
+            .into_iter()
+            .map(|(e, _)| OneTopologyMatch {
+                record: e.to_record_json(),
+                entity: e.clone(),
+            })
+            .collect();
+
+        // Compute deterministic SHA3-256 receipt (query + visible candidate set + result).
+        let query_canon = json!({
+            "layer": query.layer,
+            "layer_lo": query.layer_lo,
+            "layer_hi": query.layer_hi,
+            "facets": query.facets,
+            "axes": query.axes,
+            "absent": query.absent,
+            "limit": query.limit,
+        });
+        let query_hash = sha3_256_bytes(query_canon.to_string().as_bytes());
+        let mut cand_h = Sha3_256::new();
+        for id in &visible_ids {
+            cand_h.update((id.len() as u64).to_le_bytes());
+            cand_h.update(id.as_bytes());
+        }
+        let candidate_set_hash: [u8; 32] = cand_h.finalize().into();
+
+        let mut res_h = Sha3_256::new();
+        for m in &matches {
+            res_h.update((m.entity.id.len() as u64).to_le_bytes());
+            res_h.update(m.entity.id.as_bytes());
+        }
+        let result_hash: [u8; 32] = res_h.finalize().into();
+
+        let mut rec_h = Sha3_256::new();
+        rec_h.update(query_hash);
+        rec_h.update(candidate_set_hash);
+        rec_h.update(result_hash);
+        let receipt_hash: [u8; 32] = rec_h.finalize().into();
+
+        let receipt = json!({
+            "query_hash": hex_encode(&query_hash),
+            "candidate_set_hash": hex_encode(&candidate_set_hash),
+            "result_hash": hex_encode(&result_hash),
+            "receipt_hash": hex_encode(&receipt_hash),
+            "candidates_scanned": candidates_scanned,
+            "candidates_visible": visible_ids.len(),
+            "candidates_matched": total_before_limit,
+        });
+
+        Ok(OneTopologyDiscoveryResult { matches, receipt })
+    }
+
+    /// Rank visible entities by any indexed ordered axis (Horon replacement for `GNODE_TOPO_ORDER`).
+    pub fn order_by_axis(
+        &self,
+        caller_site_id: &str,
+        axis: &str,
+        limit: usize,
+        offset: usize,
+        desc: bool,
+    ) -> Vec<(String, u64)> {
+        let cache = self.entity_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<(String, u64)> = cache
+            .values()
+            .filter(|e| e.visible_to(caller_site_id))
+            .filter_map(|e| e.ordered_scores.get(axis).map(|&s| (e.id.clone(), s)))
+            .collect();
+        if desc {
+            rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        } else {
+            rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        let iter = rows.into_iter().skip(offset);
+        if limit > 0 {
+            iter.take(limit).collect()
+        } else {
+            iter.collect()
+        }
     }
 
     /// Execute a two-stage stratified discovery query with strict tenant isolation
@@ -926,6 +1707,7 @@ impl HoronTopologyProjection {
         let cfg = HoronConfig {
             semantic_dims: MESH_SEMANTIC_DIMS as u8,
             auto_compact_threshold: 0,
+            wal_batch_size: 4096,
             ..HoronConfig::default()
         };
         let sim = Horon::open_with_config(scratch.path(), cfg)
@@ -970,12 +1752,56 @@ impl HoronTopologyProjection {
     }
 }
 
+fn parse_watermark(vals: Vec<Option<String>>) -> Option<SyncWatermark> {
+    let parse_u64 = |idx: usize| -> u64 {
+        vals.get(idx)
+            .and_then(|o| o.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    Some(SyncWatermark {
+        gen: parse_u64(0),
+        ec: parse_u64(1),
+        ro: parse_u64(2),
+    })
+}
+
+fn read_valkey_watermark(conn: &mut redis::Connection, topology_key: &str) -> Option<SyncWatermark> {
+    let vals: redis::RedisResult<Vec<Option<String>>> = redis::cmd("HMGET")
+        .arg(format!("{}:meta", topology_key))
+        .arg("gen")
+        .arg("ec")
+        .arg("ro")
+        .query(conn);
+    vals.ok().and_then(parse_watermark)
+}
+
+async fn read_valkey_watermark_async(
+    conn: &mut redis::aio::MultiplexedConnection,
+    topology_key: &str,
+) -> Option<SyncWatermark> {
+    let vals: redis::RedisResult<Vec<Option<String>>> = redis::cmd("HMGET")
+        .arg(format!("{}:meta", topology_key))
+        .arg("gen")
+        .arg("ec")
+        .arg("ro")
+        .query_async(conn)
+        .await;
+    vals.ok().and_then(parse_watermark)
+}
+
+fn sha3_256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(data);
+    h.finalize().into()
+}
+
 fn upsert_entity_into(horon: &Horon, entity: &MeshEntity) -> Result<(), String> {
     let key = MeshEntity::horon_key(&entity.id);
     let payload = serde_json::to_vec(entity)
         .map_err(|e| format!("failed to serialize entity {}: {}", entity.id, e))?;
     horon
-        .put(&key, &payload)
+        .put_data_only(&key, &payload)
         .map_err(|e| format!("horon put {} failed: {}", key, e))?;
 
     // Always write canonical identity/visibility metadata.

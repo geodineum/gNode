@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::geometric_precision::FixedPoint;
-use crate::topology_schema::{index_score, layer_code, layer_coordinate, layer_interval, Kind, Shape, TopologySchema, Writer, WIDTH};
+use crate::topology_schema::{index_score, layer_code, layer_coordinate, Kind, Shape, TopologySchema, Writer, WIDTH};
 use crate::{GeometricError, Result};
 
 pub const LIFECYCLE_ACTIVE: f64 = 0.25;
@@ -127,7 +127,9 @@ impl Constellation {
     pub fn register(&self, conn: &mut redis::Connection, e: &Encoded) -> Result<RegisterReply> {
         // the daemon declares an entity whole: what it leaves out is dropped
         let reply: String = self.fcall(conn, "GNODE_TOPO_REGISTER", &[&e.id, &e.shape, &e.record, &e.ordered, &e.colours, &e.preserve, "replace"])?;
-        serde_json::from_str(&reply).map_err(GeometricError::Json)
+        let parsed: RegisterReply = serde_json::from_str(&reply).map_err(GeometricError::Json)?;
+        crate::integration::handlers::horon_mesh::push_sync_after_register(conn, self, &[e.id.as_str()], 1);
+        Ok(parsed)
     }
 
     pub fn place(&self, conn: &mut redis::Connection, p: &Placement, e: &Encoded) -> Result<RegisterReply> {
@@ -135,25 +137,40 @@ impl Constellation {
         let hbe = p.heartbeat_env.clone().unwrap_or_default();
         let reply: String = self.fcall(conn, "GNODE_TOPO_PLACE",
             &[&e.id, &e.shape, &p.of, &p.on, &p.env, &p.heartbeat, &weight, &e.record, &e.ordered, &e.colours, &hbe])?;
-        serde_json::from_str(&reply).map_err(GeometricError::Json)
+        let parsed: RegisterReply = serde_json::from_str(&reply).map_err(GeometricError::Json)?;
+        crate::integration::handlers::horon_mesh::push_sync_after_register(conn, self, &[e.id.as_str()], 1);
+        Ok(parsed)
     }
 
     pub fn deregister(&self, conn: &mut redis::Connection, id: &str) -> Result<()> {
         let _: String = self.fcall(conn, "GNODE_TOPO_DEREGISTER", &[id])?;
+        crate::integration::handlers::horon_mesh::push_sync_after_deregister(conn, self, id);
         Ok(())
     }
 
-    /// Records of every entity in the layer interval of `shape_or_layer` that passes the filters.
+    /// Records of every entity in the layer interval of `shape_or_layer` that passes the filters,
+    /// executed directly on this node's Horon topology engine (with O(1) ValKey generation sync).
     pub fn query(&self, conn: &mut redis::Connection, shape_or_layer: &str, filters: &Filters, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.query_with(conn, shape_or_layer, filters, &serde_json::json!({ "limit": limit }))
     }
 
-    /// `query` with GNODE_TOPO_QUERY's options as given (`limit`, and `private`/`own` for a tenant's view).
+    /// `query` with tenant-visibility options (`limit`, and `private`/`own` for a tenant's view),
+    /// executed directly on Horon (`horon_mesh::HoronTopologyProjection`).
     pub fn query_with(&self, conn: &mut redis::Connection, shape_or_layer: &str, filters: &Filters, opts: &serde_json::Value) -> Result<Vec<serde_json::Value>> {
-        let (lo, hi) = layer_interval(shape_or_layer).map_err(GeometricError::InvalidState)?;
-        let f = serde_json::to_string(filters).map_err(GeometricError::Json)?;
-        let raw: Vec<String> = self.fcall(conn, "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &f, &opts.to_string()])?;
-        raw.iter().map(|r| serde_json::from_str(r).map_err(GeometricError::Json)).collect()
+        let limit = opts.get("limit").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let query = crate::horon_mesh::OneTopologyQuery::from_filters(shape_or_layer, filters, limit)
+            .map_err(GeometricError::InvalidState)?;
+        let caller = if opts.get("private").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+            opts.get("own").and_then(|v| v.as_str()).unwrap_or("")
+        } else {
+            ""
+        };
+        let proj = crate::integration::handlers::horon_mesh::sync_constellation(conn, self)
+            .map_err(GeometricError::Other)?;
+        let res = proj
+            .discover_one_topology(caller, &query)
+            .map_err(GeometricError::Other)?;
+        Ok(res.matches.into_iter().map(|m| m.record).collect())
     }
 
     pub fn route(&self, conn: &mut redis::Connection, service: &str) -> Result<Routed> {
@@ -200,6 +217,7 @@ impl Constellation {
     /// Lease holder only: placement health from heartbeats, entity health as the max over placements.
     pub fn derive_health(&self, conn: &mut redis::Connection, now_s: u64, fresh_s: u64, node_id: &str) -> Result<HealthPass> {
         let r: Vec<i64> = self.fcall_leased(conn, "GNODE_TOPO_HEALTH_DERIVE", &[&now_s.to_string(), &fresh_s.to_string(), node_id])?;
+        let _ = crate::integration::handlers::horon_mesh::sync_constellation(conn, self);
         Ok(HealthPass { fresh: r.first().copied().unwrap_or(0) as u64, placements: r.get(1).copied().unwrap_or(0) as u64, entities: r.get(2).copied().unwrap_or(0) as u64 })
     }
 
@@ -212,6 +230,7 @@ impl Constellation {
         }
         let updates = serde_json::Value::Object(upd).to_string();
         let _: String = self.fcall_leased(conn, "GNODE_TOPO_SET_DERIVED", &[id, &updates, "", "", &ts.to_string(), "", node_id])?;
+        crate::integration::handlers::horon_mesh::push_sync_after_register(conn, self, &[id], 1);
         Ok(())
     }
 
@@ -219,6 +238,7 @@ impl Constellation {
     pub fn set_meta(&self, conn: &mut redis::Connection, id: &str, meta: serde_json::Value, ts: u64, node_id: &str) -> Result<()> {
         let updates = serde_json::json!({ "m": meta }).to_string();
         let _: String = self.fcall_leased(conn, "GNODE_TOPO_SET_DERIVED", &[id, &updates, "", "", &ts.to_string(), "", node_id])?;
+        crate::integration::handlers::horon_mesh::push_sync_after_register(conn, self, &[id], 1);
         Ok(())
     }
 

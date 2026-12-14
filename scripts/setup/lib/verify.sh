@@ -85,11 +85,12 @@ verify_gnode_daemon() {
     fi
     success "the constellation is present"
 
+    # Layer 1 score range in Q0.48: [1*2^40, 2*2^40 - 1]
     local nodes=$(VALKEY_USER=gnode_daemon \
-        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh FCALL_RO GNODE_TOPO_QUERY \
-        1 "$topology_key" 1 1 '{}' 2>/dev/null || echo "[]")
+        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh ZRANGEBYSCORE \
+        "${topology_key}:ix:layer" 1099511627776 2199023255551 2>/dev/null || echo "")
 
-    if [[ "$nodes" == "[]" ]] || [[ "$nodes" == "" ]]; then
+    if [[ -z "$nodes" ]]; then
         error "no node registered on the one topology"
         return 1
     fi
@@ -311,21 +312,21 @@ test_topology_discovery() {
 
     info "Testing discovery on the one topology..."
 
-    # Layer 1: the nodes
+    # Layer 1: the nodes (Q0.48 interval [1*2^40, 2*2^40 - 1])
     local nodes=$(VALKEY_USER=gnode_daemon \
-        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh FCALL_RO GNODE_TOPO_QUERY \
-        1 "$topology_key" 1 1 '{}' 2>/dev/null || echo "[]")
+        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh ZRANGEBYSCORE \
+        "${topology_key}:ix:layer" 1099511627776 2199023255551 2>/dev/null || echo "")
 
-    if [[ "$nodes" == "[]" ]] || [[ "$nodes" == "" ]]; then
+    if [[ -z "$nodes" ]]; then
         error "node discovery failed"
         return 1
     fi
     success "nodes: $nodes"
 
-    # Layer 2: the components
+    # Layer 2: the components (Q0.48 interval [2*2^40, 3*2^40 - 1])
     local tools=$(VALKEY_USER=gnode_daemon \
-        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh FCALL_RO GNODE_TOPO_QUERY \
-        1 "$topology_key" 2 2 '{}' 2>/dev/null || echo "[]")
+        ${GNODE_SCRIPTS_DIR:-${GNODE_DIR:-/opt/gNode}/scripts}/valkey-cli-secure.sh ZRANGEBYSCORE \
+        "${topology_key}:ix:layer" 2199023255552 3298534883327 2>/dev/null || echo "")
 
     info "components: $tools"
 

@@ -43,13 +43,14 @@ pub fn register(
             }}},
             "layer": {"type": "string"},
             "topology_key": {"type": "string"},
-            "lookup": {"type": "string", "enum": ["index"]}
+            "lookup": {"type": "string", "enum": ["horon"]},
+            "receipt": {"type": "object"}
         }
     });
     descriptors.push(CommandDescriptor {
         name: "geometric_discover",
         category: "geometric",
-        description: "One query on the one topology: entities of the layer whose colours hold every named facet and whose ordered axes fall in every named range; axes not named do not count. Records carry their colour",
+        description: "Deterministic Horon-backed discovery on the one topology: entities of the layer whose colours hold every named facet and whose ordered axes fall in every named range; axes not named do not count. Returns records with their colour and a SHA3-256 receipt",
         params_schema: params.clone(),
         returns_schema: returns.clone(),
         example: r#"{"cmd":"geometric_discover","params":{"layer":"daemon","facets":{"domain":"workflow"},"axes":{"contract_version":["v2","v5"]},"limit":5}}"#,

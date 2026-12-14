@@ -1,11 +1,14 @@
 //! `register_service`, `deregister_service`, `geometric_discover` and
 //! `geometric_discover_range` on the one topology (SPEC-ONE-TOPOLOGY §4, §13.3).
 //!
-//! A registration declares axes BY NAME (words for colours and rungs, a fraction where
-//! the axis is freeform); the encoder refuses a wrong declaration with the axis named
-//! before anything reaches the store. Discovery is one `GNODE_TOPO_QUERY`: a layer
-//! interval drives, facets and axis ranges verify, records come back with their colour.
-//! Both lanes (sync batch, async concurrent) run the same plan; only the executor differs.
+//! ValKey is the distributed write/relay/consensus bus: a registration declares axes
+//! BY NAME (words for colours and rungs, a fraction where the axis is freeform), is
+//! validated by the compiled schema, written atomically to ValKey, and push-synced to
+//! the node's persistent Horon `.htt` engine (`GNODE_HORON_DIR`).
+//! Discovery (`geometric_discover`, `geometric_discover_range`, `discover_with_endpoints`)
+//! executes natively on Horon with O(1) ValKey generation reconciliation, strict tenant
+//! isolation, and replayable SHA3-256 receipts. Both lanes (sync batch, async concurrent)
+//! run the same plan.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -193,6 +196,15 @@ pub fn register(conn: &mut redis::Connection, site_id: &str, params: Value) -> C
             return CommandResult::error(format!("Registration refused: {}", e));
         }
     }
+    let placement_id = plan.placement.as_ref().map(|(pl, _)| pl.id());
+    let mut synced_ids: Vec<&str> = vec![plan.entity.id.as_str()];
+    if let Some(ref pid) = placement_id {
+        synced_ids.push(pid.as_str());
+    }
+    let gen_steps = 1
+        + u64::from(plan.placement.is_some())
+        + u64::from(plan.labels.is_some());
+    super::horon_mesh::push_sync_after_register(conn, c, &synced_ids, gen_steps);
     register_reply(&plan, c)
 }
 
@@ -210,6 +222,15 @@ pub async fn register_async(conn: &mut AsyncConnection, site_id: &str, params: V
             return CommandResult::error(format!("Registration refused: {}", e));
         }
     }
+    let placement_id = plan.placement.as_ref().map(|(pl, _)| pl.id());
+    let mut synced_ids: Vec<&str> = vec![plan.entity.id.as_str()];
+    if let Some(ref pid) = placement_id {
+        synced_ids.push(pid.as_str());
+    }
+    let gen_steps = 1
+        + u64::from(plan.placement.is_some())
+        + u64::from(plan.labels.is_some());
+    super::horon_mesh::push_sync_after_register_async(conn, c, &synced_ids, gen_steps).await;
     register_reply(&plan, c)
 }
 
@@ -232,7 +253,11 @@ pub fn deregister(conn: &mut redis::Connection, _site_id: &str, params: Value) -
     if p.service_id.is_empty() { return CommandResult::error("Service ID cannot be empty"); }
     if p.service_id == "gNode" || p.service_id.starts_with("gNode@") { return CommandResult::error("Cannot deregister the gNode component itself"); }
     let c = crate::constellation::for_entity(conn, &p.service_id);
-    deregister_reply(&p.service_id, fcall(&c.key(), "GNODE_TOPO_DEREGISTER", &[&p.service_id]).query(conn))
+    let r: redis::RedisResult<String> = fcall(&c.key(), "GNODE_TOPO_DEREGISTER", &[&p.service_id]).query(conn);
+    if r.is_ok() {
+        super::horon_mesh::push_sync_after_deregister(conn, &c, &p.service_id);
+    }
+    deregister_reply(&p.service_id, r)
 }
 
 pub async fn deregister_async(conn: &mut AsyncConnection, _site_id: &str, params: Value) -> CommandResult {
@@ -240,7 +265,11 @@ pub async fn deregister_async(conn: &mut AsyncConnection, _site_id: &str, params
     if p.service_id.is_empty() { return CommandResult::error("Service ID cannot be empty"); }
     if p.service_id == "gNode" || p.service_id.starts_with("gNode@") { return CommandResult::error("Cannot deregister the gNode component itself"); }
     let c = crate::constellation::for_entity_async(conn, &p.service_id).await;
-    deregister_reply(&p.service_id, fcall(&c.key(), "GNODE_TOPO_DEREGISTER", &[&p.service_id]).query_async(conn).await)
+    let r: redis::RedisResult<String> = fcall(&c.key(), "GNODE_TOPO_DEREGISTER", &[&p.service_id]).query_async(conn).await;
+    if r.is_ok() {
+        super::horon_mesh::push_sync_after_deregister_async(conn, &c, &p.service_id).await;
+    }
+    deregister_reply(&p.service_id, r)
 }
 
 /// `geometric_discover` and `geometric_discover_range` under the one topology.
@@ -314,22 +343,45 @@ pub fn plan_discover(schema: &TopologySchema, p: &DiscoverParams) -> Result<(Str
     Ok((layer, f))
 }
 
-fn discover_reply(records: Vec<Value>, layer: &str, c: &Constellation) -> CommandResult {
-    let results: Vec<Value> = records.iter().map(|r| json!({
-        "service_id": r["id"], "shape": r["sh"], "environment": r["env"], "colour": r["c"], "metadata": r["m"],
-        "health": r["pd"][17], "load": r["pd"][16],
-    })).collect();
-    CommandResult::success(json!({ "total_matches": results.len(), "results": results, "layer": layer, "topology_key": c.key(), "lookup": "index" }))
+fn discover_reply_horon(
+    res: crate::horon_mesh::OneTopologyDiscoveryResult,
+    layer: &str,
+    c: &Constellation,
+) -> CommandResult {
+    let results: Vec<Value> = res
+        .matches
+        .iter()
+        .map(|m| {
+            let r = &m.record;
+            json!({
+                "service_id": m.entity.id,
+                "shape": m.entity.shape,
+                "environment": m.entity.environment,
+                "colour": m.entity.colour_json(),
+                "metadata": m.entity.metadata_json(),
+                "health": r["pd"][17],
+                "load": r["pd"][16],
+            })
+        })
+        .collect();
+    CommandResult::success(json!({
+        "total_matches": results.len(),
+        "results": results,
+        "layer": layer,
+        "topology_key": c.key(),
+        "lookup": "horon",
+        "receipt": res.receipt,
+    }))
 }
 
 /// The shapes a tenant registers itself as (tenant_guard: site, web, app, headless). Another tenant's record
 /// of one of these is not a tenant's to see.
 const TENANT_SHAPES: [&str; 2] = ["3.1", "3.2"];
 
-/// GNODE_TOPO_QUERY options for a discovery by `site_id`. The operator (a served constellation's own tag)
+/// Tenant-scoped discovery options for `site_id`. The operator (a served constellation's own tag)
 /// sees every record. A tenant sees the providers and other entities the operator's manifest registers, and
 /// its own records, but no other tenant's site or app: those carried every tenant's url, name, active gCore
-/// managers and PHP version to every other tenant (11-05). The cut is made inside the query, before `limit`.
+/// managers and PHP version to every other tenant (11-05). Enforced inside Horon before `limit` and receipt hashing.
 pub fn discover_opts(site_id: &str, limit: usize) -> Value {
     if crate::constellation::served().iter().any(|c| c.name == site_id) {
         return json!({ "limit": limit });
@@ -346,8 +398,16 @@ pub fn discover(conn: &mut redis::Connection, site_id: &str, params: Value) -> C
     let c = &crate::constellation::for_entity(conn, site_id);
     let p: DiscoverParams = match serde_json::from_value(params) { Ok(p) => p, Err(e) => return CommandResult::error(format!("Invalid parameters: {}", e)) };
     let (layer, f) = match plan_discover(schema, &p) { Ok(x) => x, Err(e) => return CommandResult::error(e) };
-    match c.query_with(conn, &layer, &f, &discover_opts(site_id, p.limit)) {
-        Ok(records) => discover_reply(records, &layer, c),
+    let query = match crate::horon_mesh::OneTopologyQuery::from_filters(&layer, &f, p.limit) {
+        Ok(q) => q,
+        Err(e) => return CommandResult::error(format!("Discovery refused: {}", e)),
+    };
+    let proj = match super::horon_mesh::sync_constellation(conn, c) {
+        Ok(proj) => proj,
+        Err(e) => return CommandResult::error(format!("Discovery refused: {}", e)),
+    };
+    match proj.discover_one_topology(site_id, &query) {
+        Ok(res) => discover_reply_horon(res, &layer, c),
         Err(e) => CommandResult::error(format!("Discovery refused: {}", e)),
     }
 }
@@ -357,12 +417,16 @@ pub async fn discover_async(conn: &mut AsyncConnection, site_id: &str, params: V
     let c = &crate::constellation::for_entity_async(conn, site_id).await;
     let p: DiscoverParams = match serde_json::from_value(params) { Ok(p) => p, Err(e) => return CommandResult::error(format!("Invalid parameters: {}", e)) };
     let (layer, f) = match plan_discover(schema, &p) { Ok(x) => x, Err(e) => return CommandResult::error(e) };
-    let (lo, hi) = layer_interval(&layer).unwrap();
-    let filters = serde_json::to_string(&f).unwrap_or_default();
-    let opts = discover_opts(site_id, p.limit).to_string();
-    let raw: redis::RedisResult<Vec<String>> = fcall(&c.key(), "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &filters, &opts]).query_async(conn).await;
-    match raw {
-        Ok(rs) => discover_reply(rs.iter().filter_map(|r| serde_json::from_str(r).ok()).collect(), &layer, c),
+    let query = match crate::horon_mesh::OneTopologyQuery::from_filters(&layer, &f, p.limit) {
+        Ok(q) => q,
+        Err(e) => return CommandResult::error(format!("Discovery refused: {}", e)),
+    };
+    let proj = match super::horon_mesh::sync_constellation_async(conn, c).await {
+        Ok(proj) => proj,
+        Err(e) => return CommandResult::error(format!("Discovery refused: {}", e)),
+    };
+    match proj.discover_one_topology(site_id, &query) {
+        Ok(res) => discover_reply_horon(res, &layer, c),
         Err(e) => CommandResult::error(format!("Discovery refused: {}", e)),
     }
 }
@@ -637,9 +701,15 @@ fn plan_ids(p: &DiscoverIdsParams) -> Result<(String, Filters), String> {
 pub fn discover_ids(conn: &mut redis::Connection, site_id: &str, params: &Value) -> Result<Vec<String>, String> {
     let p: DiscoverIdsParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid parameters: {}", e))?;
     let (layer, f) = plan_ids(&p)?;
+    let query = crate::horon_mesh::OneTopologyQuery::from_filters(&layer, &f, p.limit)?;
     let c = crate::constellation::for_entity(conn, site_id);
-    let mut ids: Vec<String> = c.query_with(conn, &layer, &f, &discover_opts(site_id, p.limit)).map_err(|e| e.to_string())?
-        .iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    let proj = super::horon_mesh::sync_constellation(conn, &c)?;
+    let mut ids: Vec<String> = proj
+        .discover_one_topology(site_id, &query)?
+        .matches
+        .into_iter()
+        .map(|m| m.entity.id)
+        .collect();
     ids.sort();
     Ok(ids)
 }
@@ -647,12 +717,15 @@ pub fn discover_ids(conn: &mut redis::Connection, site_id: &str, params: &Value)
 pub async fn discover_ids_async(conn: &mut AsyncConnection, site_id: &str, params: &Value) -> Result<Vec<String>, String> {
     let p: DiscoverIdsParams = serde_json::from_value(params.clone()).map_err(|e| format!("Invalid parameters: {}", e))?;
     let (layer, f) = plan_ids(&p)?;
+    let query = crate::horon_mesh::OneTopologyQuery::from_filters(&layer, &f, p.limit)?;
     let c = crate::constellation::for_entity_async(conn, site_id).await;
-    let (lo, hi) = layer_interval(&layer)?;
-    let filters = serde_json::to_string(&f).unwrap_or_default();
-    let opts = discover_opts(site_id, p.limit).to_string();
-    let raw: Vec<String> = fcall(&c.key(), "GNODE_TOPO_QUERY", &[&lo.to_string(), &hi.to_string(), &filters, &opts]).query_async(conn).await.map_err(|e| e.to_string())?;
-    let mut ids: Vec<String> = raw.iter().filter_map(|r| serde_json::from_str::<Value>(r).ok()).filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    let proj = super::horon_mesh::sync_constellation_async(conn, &c).await?;
+    let mut ids: Vec<String> = proj
+        .discover_one_topology(site_id, &query)?
+        .matches
+        .into_iter()
+        .map(|m| m.entity.id)
+        .collect();
     ids.sort();
     Ok(ids)
 }

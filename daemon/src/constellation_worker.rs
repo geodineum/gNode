@@ -244,7 +244,12 @@ impl DaemonWorker for ConstellationWorker {
                         }
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    // Non-lease worker node: keep persistent Horon topology.htt warm via O(1) gen check.
+                    if let Err(e) = crate::integration::handlers::horon_mesh::sync_constellation(&mut conn, c) {
+                        warn!("{}: Horon background sync failed: {}", c.name, e);
+                    }
+                }
                 Err(e) => warn!("{}: constellation pass failed: {}", c.name, e),
             }
         }

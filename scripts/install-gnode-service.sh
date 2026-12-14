@@ -431,7 +431,7 @@ if [ -d "$PROD_DIR" ]; then
 
     # Required directories for systemd ProtectSystem=strict + ReadWritePaths
     # These MUST exist before the service starts or namespace setup fails
-    for subdir in logs run; do
+    for subdir in logs run .gnode/horon; do
         mkdir -p "$PROD_DIR/$subdir"
         chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/$subdir"
         chmod 750 "$PROD_DIR/$subdir"
@@ -439,7 +439,7 @@ if [ -d "$PROD_DIR" ]; then
     mkdir -p /var/log/geodineum/gnode
     chown "$GNODE_USER:$GNODE_GROUP" /var/log/geodineum/gnode
     chmod 750 /var/log/geodineum/gnode
-    echo "✓ Created required directories (logs, run, /var/log/geodineum/gnode)"
+    echo "✓ Created required directories (logs, run, .gnode/horon, /var/log/geodineum/gnode)"
 fi
 
 # Development directory (if different from production)

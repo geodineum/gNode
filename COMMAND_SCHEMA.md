@@ -2,8 +2,8 @@
 
 Definitive reference for all daemon commands and ValKey Lua functions.
 
-**Base daemon**: 39 commands, 23 Lua libraries (211 functions)
-**With CMS extension** (default companion; opt out with `GEODINEUM_SKIP_CMS=true`): 58 commands, 24 Lua libraries (221 functions)
+**Base daemon**: 44 commands, 23 Lua libraries (210 functions)
+**With CMS extension** (default companion; opt out with `GEODINEUM_SKIP_CMS=true`): 63 commands, 24 Lua libraries (220 functions)
 
 > Counting basis — *commands* = one canonical command per row in Part 1
 > (the uppercase / camelCase / short forms are aliases, not separate
@@ -168,9 +168,9 @@ Commands are sent via XADD to the unified stream. Most accept both lowercase and
 
 ---
 
-### System (10 commands)
+### System (11 commands)
 
-Source: `daemon/src/integration/handlers/system.rs`
+Source: `daemon/src/integration/handlers/system.rs` (`extension_supervisor_status` in `daemon/src/ext_supervisor.rs`)
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
@@ -184,17 +184,22 @@ Source: `daemon/src/integration/handlers/system.rs`
 | `describe` | — | `{}` | Array of `{name, category, description, params_schema, returns_schema, example}` | List all available commands with schemas |
 | `extension_list` | `EXTENSION_LIST` | `{}` | Array of `{name, version, commands, lua_libraries}` | List loaded extensions |
 | `extension_info` | `EXTENSION_INFO` | `{name: string}` | `{name, version, path, commands, functions}` | Extension details |
+| `extension_supervisor_status` | `EXTENSION_SUPERVISOR_STATUS` | `{}` | `{supervisor_mode, extension_count, extensions}` | Live telemetry and circuit-breaker state for out-of-process Ed25519-verified extension workers (operator-only) |
 
 ---
 
-### Geometric (2 commands)
+### Geometric & Horon Mesh Orchestrator (6 commands)
 
-Source: `daemon/src/integration/handlers/geometric.rs`. One query on the one topology (`GNODE_TOPO_QUERY`): the entities of a layer whose colours hold every named facet and whose ordered axes fall in every named range; axes the query does not name do not count. Records carry their colour.
+Source: `daemon/src/integration/handlers/geometric.rs`, `daemon/src/integration/handlers/one_topology.rs`, and `daemon/src/integration/handlers/horon_mesh.rs`. Discovery queries execute directly against the daemon's persistent Horon `.htt` projection (`GNODE_HORON_DIR`), kept warm by push-sync on register/deregister/place/health-derive and O(1) ValKey generation checks. Every discovery response includes a deterministic SHA3-256 `receipt` hashed strictly over the caller's visible candidate set.
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
-| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, absent?: [axis or colour], limit?: int = 0 (no limit)}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata, health, load}], layer, topology_key, lookup: "index"}` | A tenant's results hold the operator-registered entities and its own records, never another tenant's site or app (layers 3.1, 3.2), cut before `limit`; the served constellation's own tag sees all. `absent` keeps entities that declare none of the names; unknown axes, colours and words are errors |
-| `geometric_discover_range` | `GEOMETRIC_DISCOVER_RANGE` | the same | the same | The same query, kept as a name |
+| `geometric_discover` | `discover`, `DISCOVER`, `geo_disc` | `{layer?: string = "3", facets?: {axis: word \| [words]}, axes?: {axis: [lo, hi]}, absent?: [axis or colour], limit?: int = 0 (no limit)}` — `layer` is a shape word (site, app, daemon, component, node) or a layer key; words are the shape's vocabulary, ranges words of an ordered axis or fractions in [0, 1] | `{total_matches, results: [{service_id, shape, environment, colour, metadata, health, load}], layer, topology_key, lookup: "horon", receipt}` | Capability, facet, axis-range, and `absent` discovery served from the Horon `.htt` projection. A tenant's results hold operator-registered entities and its own records, never another tenant's site or app (layers 3.1, 3.2), cut before `limit` and before receipt hashing; unknown axes, colours and words are errors |
+| `geometric_discover_range` | `GEOMETRIC_DISCOVER_RANGE` | the same | the same | The same Horon discovery query, kept as a name |
+| `stratified_discover` | `STRATIFIED_DISCOVER` | `{shape?, environment?, filters?: [...], objectives?: [...], norm?, prefer_headroom?, limit?, entities?}` | `{matches, receipt, candidates_scanned, elapsed_us}` | Two-stage Stage-1 categorical + Stage-2 Q64.64 asymmetric shortfall ranking over the Horon `.htt` projection with SHA3-256 `QueryReceipt` (tenant-isolated) |
+| `pareto_discover` | `PARETO_DISCOVER` | `{shape?, environment?, filters?: [...], objectives?: [...], limit?, entities?}` | `{frontier, receipt, candidates_scanned, elapsed_us}` | Exact multi-objective Pareto non-dominated frontier over the Horon `.htt` projection with SHA3-256 `QueryReceipt` (tenant-isolated) |
+| `topology_checkpoint` | `TOPOLOGY_CHECKPOINT` | `{constellation?}` | `{checkpoint, verified, entity_count, path}` | Compact, seal epoch, verify `fsck`, and emit an Ed25519 C2SP-style `SignedCheckpoint` for zero-credential edge mirrors (operator-only) |
+| `topology_what_if` | `TOPOLOGY_WHAT_IF` | `{mutations: [...], query: {...}}` | `{baseline, simulated, diff, baseline_receipt, simulated_receipt}` | Speculative dry-run simulation on an isolated `.htt` clone returning baseline vs. simulated routing diff and receipts with zero live mutation (operator-only) |
 
 ---
 
@@ -283,7 +288,7 @@ Source: `daemon/src/integration/handlers/diagnostic.rs`
 | `connection_status` | `CONNECTION_STATUS` | `{}` | `{pool_size, active, idle, ...}` | Connection pool status |
 | `performance_metrics` | `PERFORMANCE_METRICS` | `{}` | `{commands_processed, avg_latency_ms, ...}` | Performance counters |
 | `security_status` | `SECURITY_STATUS` | `{}` | `{acl_user, keyspace_pattern, ...}` | Security posture info |
-| `topology_status` | `TOPOLOGY_STATUS` | `{}` | `{topology_status: {services_registered, capabilities_defined, load_order_calculated, topology_health}}` | Placeholder counters (0/false); read the topology with `geometric_discover` or `GNODE_TOPO_QUERY` |
+| `topology_status` | `TOPOLOGY_STATUS` | `{}` | `{topology_status: {services_registered, capabilities_defined, load_order_calculated, topology_health}}` | Placeholder counters (0/false); read the topology with `geometric_discover` |
 
 ---
 
@@ -340,9 +345,9 @@ All functions use `FCALL <function_name> <numkeys> [keys...] [args...]`. The `se
 
 ---
 
-### gnode_topo — 29 functions
+### gnode_topo — 27 functions
 
-The one topology of a constellation (`{c}:gnode:constellation`): one record shape for every layer, indexes and facet sets maintained by the library, placements with rings, in-flight sets, REACH labels and the deny list, derived writes under the writer lease. `GNODE_TOPO_CREATE/LIST/DELETE/STATS/EXISTS` and the entity/edge getters also serve the named topologies `{c}:gnode:topo:<name>` (created by the gNode-TOPO extension).
+The one topology of a constellation (`{c}:gnode:constellation`): distributed write/relay/consensus primitives in ValKey (one record shape for every layer, indexes and facet sets, DAG edges, placements with weighted round-robin rings, in-flight sets, REACH labels and the deny list, derived writes under the writer lease). Geometric querying and axis ranking (`GNODE_TOPO_QUERY` and `GNODE_TOPO_ORDER`) are retired from ValKey Lua and run natively inside the daemon's persistent Horon `.htt` projection (`geometric_discover`, `stratified_discover`, `pareto_discover`). `GNODE_TOPO_CREATE/LIST/DELETE/STATS/EXISTS` and the entity/edge getters also serve the named topologies `{c}:gnode:topo:<name>` (created by the gNode-TOPO extension).
 
 | Function | Keys | Args | Returns | Description |
 |----------|------|------|---------|-------------|
@@ -364,8 +369,6 @@ The one topology of a constellation (`{c}:gnode:constellation`): one record shap
 | `GNODE_TOPO_REGISTER` | tk | id, shape_key, record_json, ordered_json `{axis: score}`, colours_json `{facet: [values]}`, preserve_csv | `{ok, eid, sh, ro, upd}` | Register an entity of a shape against the published per-shape map: layer interval, vocabularies, one-valued facets; `ro` allocated once; zone-B slots in preserve_csv kept on update; the shape's `fundamentality_default` applied when none is declared |
 | `GNODE_TOPO_PLACE` | tk | id, shape_key (4.1\|4.2), of, on, env, heartbeat_component, weight, record_json, ordered_json, colours_json [, heartbeat_env] | `{ok, eid, sh, ro, upd}` | A placement of a component (4.1) or service (4.2) on a node; a 4.2 joins the ring; weight 0 = standby |
 | `GNODE_TOPO_DEREGISTER` | tk | id | `{ok, eid, placements_removed}` | Remove an entity, its indexes, edges and placements |
-| `GNODE_TOPO_QUERY` | tk | layer_lo, layer_hi, filters_json `{axes: {name: [lo, hi]}, facets: {name: [any-of]}}` [, opts_json `{limit}`] | array of record JSON | The layer interval drives, every other constraint is one index lookup per candidate, survivors decode. `no-writes` |
-| `GNODE_TOPO_ORDER` | tk | axis [, limit, offset, desc] | ids with scores | A ranking by one indexed axis. `no-writes` |
 | `GNODE_TOPO_ROUTE` | tk | service | `[placement, node, "ring"\|"standby"]` | Exact weighted round-robin over the service's healthy active placements from one shared counter; weight 0 only when the ring is empty |
 | `GNODE_TOPO_DEPART` | tk | placement, cid, now_ms | `OK` | A relayed command left for this placement (in-flight set scored by departure) |
 | `GNODE_TOPO_ARRIVE` | tk | placement, cid | 0\|1 | Its reply arrived |
@@ -623,7 +626,7 @@ Application-level consumer group management.
 
 ---
 
-### gnode_hash — 7 functions
+### gnode_hash — 8 functions
 
 Hash operations with metric tracking.
 
@@ -634,6 +637,7 @@ Hash operations with metric tracking.
 | `GNODE_HASH_HGET` | key | field, site_id | value or nil | Get single hash field |
 | `GNODE_HASH_HEXISTS` | key | field, site_id | 1 or 0 | Check field existence |
 | `GNODE_HASH_HSET` | key | field, value, site_id | 1 (new) or 0 (updated) | Set hash field |
+| `GNODE_HASH_HDEL` | key | field, site_id | 1 (deleted) or 0 | Delete hash field |
 | `GNODE_HASH_LPUSH` | key | value, site_id | list length | Push to list |
 | `GNODE_HASH_HMSET` | key | field/value pairs..., site_id | `"OK"` | Set multiple hash fields |
 
@@ -785,9 +789,9 @@ Asset storage and bundle manifest management.
 
 | Tier | Libraries | Functions | Commands |
 |------|-----------|-----------|----------|
-| Base | 23 | 211 | 39 |
+| Base | 23 | 210 | 44 |
 | CMS (default companion) | 1 | 10 | 19 |
-| **Total (core + CMS)** | **24** | **221** | **58** |
+| **Total (core + CMS)** | **24** | **220** | **63** |
 
 Additional signed extensions are commercial and load from `$GNODE_EXT_DIR`;
 they contribute their own libraries, functions, and commands and are

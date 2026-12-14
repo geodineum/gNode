@@ -40,6 +40,7 @@ fn entity(
         axes: axis_map,
         of: None,
         on: None,
+        ..Default::default()
     }
 }
 
@@ -552,4 +553,171 @@ fn what_if_simulation_computes_routing_diff_without_mutating_live_topology() {
         });
     }
     assert!(too_many.build_query().is_err());
+}
+
+#[test]
+fn one_topology_capability_facets_axes_absent_and_tenant_isolation_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one-topo-parity.htt");
+    let proj = HoronTopologyProjection::open(&path, "gnode/test/one-topo", [0x55; 32]).unwrap();
+
+    let q48 = |f: f64| -> String {
+        gnode::topology_schema::index_score(&gnode::geometric_precision::FixedPoint::from_f64(f))
+            .to_string()
+    };
+    let mk = |id: &str, sh: &str, env: &str, q: Value, c: Value, m: Value, ro: u64| -> MeshEntity {
+        let ly = gnode::topology_schema::layer_code(sh).unwrap();
+        let rec = json!({
+            "id": id, "sh": sh, "env": env, "ly": ly, "ro": ro,
+            "q": q, "c": c, "m": m,
+            "pd": [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.2,1.0,0.25,0.0,0.0,0.0,0.0,0.0]
+        });
+        MeshEntity::from_valkey_record(id, &rec, None)
+    };
+
+    let entities = vec![
+        mk("gflow", "3.3", "production",
+           json!({"contract_version": q48(0.2), "latency_class": q48(0.25), "fundamentality": q48(0.3)}),
+           json!({"protocol": ["gnode_stream", "resp3_direct"], "domain": ["workflow"], "implementation_language": ["rust"]}),
+           json!({"manifest": "gFlow/geodeploy.yaml"}), 1),
+        mk("gschedule", "3.3", "production",
+           json!({"contract_version": q48(0.4), "latency_class": q48(0.5), "fundamentality": q48(0.3)}),
+           json!({"protocol": ["gnode_stream"], "domain": ["workflow", "orchestration"], "implementation_language": ["rust"]}),
+           json!({"manifest": "gSchedule/geodeploy.yaml"}), 2),
+        mk("geodine", "3.3", "production",
+           json!({"latency_class": q48(0.75), "fundamentality": q48(0.5)}),
+           json!({"protocol": ["gnode_stream"], "domain": ["ml_inference"], "implementation_language": ["php"]}),
+           json!({}), 3),
+        mk("tenant_a", "3.1", "production",
+           json!({"fundamentality": q48(0.7)}),
+           json!({"protocol": ["http_rest"], "domain": ["presentation"]}),
+           json!({"url": "https://a.example"}), 4),
+        mk("tenant_b", "3.1", "production",
+           json!({"fundamentality": q48(0.7)}),
+           json!({"protocol": ["http_rest"], "domain": ["presentation"]}),
+           json!({"url": "https://b.example"}), 5),
+        mk("gNode", "2", "global",
+           json!({"fundamentality": q48(0.2)}),
+           json!({"protocol": ["library"], "implementation_language": ["rust"]}),
+           json!({}), 6),
+    ];
+    proj.sync_entities(&entities).unwrap();
+
+    // 1. Find-by-capability: multi-valued facet any-of + AND + ordered axis closed range [0.2, 0.5]
+    let f = gnode::constellation::Filters::default()
+        .facet("domain", &["workflow"])
+        .facet("protocol", &["resp3_direct", "gnode_stream"])
+        .facet("implementation_language", &["rust"])
+        .range("contract_version", 0.2, 0.5);
+    let q = gnode::horon_mesh::OneTopologyQuery::from_filters("3.3", &f, 10).unwrap();
+    let res = proj.discover_one_topology("geodineum", &q).unwrap();
+    let ids: Vec<&str> = res.matches.iter().map(|m| m.entity.id.as_str()).collect();
+    assert_eq!(ids, vec!["gflow", "gschedule"], "deterministic (layer, id) order");
+    assert_eq!(res.receipt["receipt_hash"].as_str().unwrap().len(), 64);
+
+    // 2. Closed axis range excludes gschedule (latency_class 0.5 > 0.3)
+    let f2 = gnode::constellation::Filters::default()
+        .facet("domain", &["workflow"])
+        .range("latency_class", 0.0, 0.3);
+    let q2 = gnode::horon_mesh::OneTopologyQuery::from_filters("3", &f2, 10).unwrap();
+    let res2 = proj.discover_one_topology("geodineum", &q2).unwrap();
+    assert_eq!(res2.matches.len(), 1);
+    assert_eq!(res2.matches[0].entity.id, "gflow");
+
+    // 3. `absent`: finds services that do NOT declare `contract_version`
+    let f_abs = gnode::constellation::Filters::default().without("contract_version");
+    let q_abs = gnode::horon_mesh::OneTopologyQuery::from_filters("3", &f_abs, 0).unwrap();
+    let res_abs = proj.discover_one_topology("geodineum", &q_abs).unwrap();
+    let abs_ids: Vec<&str> = res_abs.matches.iter().map(|m| m.entity.id.as_str()).collect();
+    assert!(abs_ids.contains(&"geodine") && abs_ids.contains(&"tenant_a") && abs_ids.contains(&"tenant_b"));
+    assert!(!abs_ids.contains(&"gflow") && !abs_ids.contains(&"gschedule"));
+
+    // 4. Strict tenant visibility isolation BEFORE limit and BEFORE receipt hashing
+    let q_all_svc = gnode::horon_mesh::OneTopologyQuery::from_filters(
+        "3",
+        &gnode::constellation::Filters::default(),
+        0,
+    )
+    .unwrap();
+    let op_res = proj.discover_one_topology("geodineum", &q_all_svc).unwrap();
+    assert_eq!(op_res.matches.len(), 5, "operator sees all 5 layer-3 services");
+    let ta_res = proj.discover_one_topology("tenant_a", &q_all_svc).unwrap();
+    let ta_ids: Vec<&str> = ta_res.matches.iter().map(|m| m.entity.id.as_str()).collect();
+    assert!(ta_ids.contains(&"tenant_a") && ta_ids.contains(&"gflow"));
+    assert!(!ta_ids.contains(&"tenant_b"), "tenant_a must never see tenant_b");
+    assert_ne!(
+        op_res.receipt["candidate_set_hash"],
+        ta_res.receipt["candidate_set_hash"],
+        "candidate_set_hash must reflect only tenant-visible entities"
+    );
+
+    // 5. Ordered axis ranking (replaces retired GNODE_TOPO_ORDER)
+    let ranked = proj.order_by_axis("geodineum", "contract_version", 2, 0, true);
+    assert_eq!(ranked[0].0, "gschedule");
+    assert_eq!(ranked[1].0, "gflow");
+
+    // 6. Persistence across close & reopen (GNODE_HORON_DIR crash-recovery proof)
+    drop(proj);
+    let reopened = HoronTopologyProjection::open(&path, "gnode/test/one-topo", [0x55; 32]).unwrap();
+    assert_eq!(reopened.entity_count(), 6, "all 6 entities hydrated from topology.htt");
+    let res_reopen = reopened.discover_one_topology("geodineum", &q).unwrap();
+    assert_eq!(
+        res_reopen.receipt["receipt_hash"], res.receipt["receipt_hash"],
+        "receipt hash is byte-identical after reopening persistent topology.htt"
+    );
+}
+
+#[test]
+fn horon_one_topology_scales_to_ten_thousand_entities_in_milliseconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scale-10k.htt");
+    let proj = HoronTopologyProjection::open(&path, "gnode/scale/topology", [0x66; 32]).unwrap();
+
+    let protocols = ["http_rest", "grpc", "gnode_stream", "websocket"];
+    let langs = ["rust", "php", "lua", "python"];
+    let shapes = ["3.1", "3.2", "3.3"];
+    let q48 = |f: f64| -> String {
+        gnode::topology_schema::index_score(&gnode::geometric_precision::FixedPoint::from_f64(f))
+            .to_string()
+    };
+
+    let mut entities = Vec::with_capacity(10_000);
+    for i in 0..10_000u32 {
+        let sh = shapes[(i % 3) as usize];
+        let ly = gnode::topology_schema::layer_code(sh).unwrap();
+        let rec = json!({
+            "id": format!("svc{i}"),
+            "sh": sh,
+            "env": "production",
+            "ly": ly,
+            "ro": i + 1,
+            "q": { "contract_version": q48([0.1, 0.2, 0.3, 0.4, 0.5][(i % 5) as usize]) },
+            "c": { "protocol": [protocols[(i % 4) as usize]], "implementation_language": [langs[(i % 7 % 4) as usize]] },
+            "m": {},
+            "pd": vec![0.0; 24],
+        });
+        entities.push(MeshEntity::from_valkey_record(&format!("svc{i}"), &rec, None));
+    }
+    proj.sync_entities(&entities).unwrap();
+
+    let f = gnode::constellation::Filters::default()
+        .facet("protocol", &["grpc"])
+        .facet("implementation_language", &["rust"])
+        .range("contract_version", 0.2, 0.3);
+    let q = gnode::horon_mesh::OneTopologyQuery::from_filters("3", &f, 0).unwrap();
+
+    let t0 = std::time::Instant::now();
+    let res = proj.discover_one_topology("geodineum", &q).unwrap();
+    let el = t0.elapsed();
+    let expected = (0..10_000u32)
+        .filter(|i| i % 4 == 1 && i % 7 % 4 == 0 && (1..=2).contains(&(i % 5)))
+        .count();
+    assert_eq!(res.matches.len(), expected);
+    let max_ms: u128 = if cfg!(debug_assertions) { 250 } else { 30 };
+    assert!(
+        el.as_millis() < max_ms,
+        "Horon 10k capability+axis query took {:?}, expected < {}ms",
+        el,
+        max_ms
+    );
 }
