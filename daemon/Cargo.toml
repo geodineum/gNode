@@ -41,8 +41,8 @@ legacy-inprocess-cms = ["dep:tera", "dep:lightningcss", "dep:minifier"]
 # Q64.64 fixed-point arithmetic (replaces hand-rolled Q32.32 in geometric_precision.rs)
 g_math = "0.8.0"
 
-# Verifiable deterministic topology store + two-stage stratified shortfall / Pareto / Ed25519 checkpoints
-horon = "0.20.1"
+# Verifiable deterministic topology store + two-stage stratified shortfall / Pareto / Hybrid PQC checkpoints
+horon = "0.21.0"
 
 # Used by the inlined geodineum_schema module (contract publisher & validator)
 anyhow = "1.0"

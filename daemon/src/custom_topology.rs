@@ -21,8 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use g_math::fixed_point::Q64_64 as FixedPoint;
 use horon::{
-    sign_full_ed25519, AggregationNorm, AxisObjective, FsckStatus, Horon, HoronConfig, HoronReader,
-    MetaPredicate, SignedCheckpoint, StratifiedQuery,
+    default_checkpoint_path, inspect_htt_state, sign_full_ed25519, sign_full_hybrid_pqc,
+    AggregationNorm, AxisObjective, CheckpointEnvelope, FsckStatus, Horon, HoronConfig,
+    HoronReader, MetaPredicate, PqSigningKeypair, PqUpgradePolicy, SignedCheckpoint,
+    StratifiedQuery,
 };
 use lazy_static::lazy_static;
 use redis::aio::MultiplexedConnection as AsyncConnection;
@@ -398,6 +400,30 @@ impl CustomHoronTopology {
         }
         let constellation_name = constellation_name.into();
         let origin = format!("gnode/{}/topo/{}.htt", constellation_name, schema.name);
+        let pq_kp = PqSigningKeypair::derive_from_ed25519(
+            signing_seed,
+            format!("custom-topo-checkpoint:{}", origin).as_bytes(),
+        );
+        if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            let cp_path = default_checkpoint_path(&path);
+            let needs_legacy_cp_upgrade = cp_path.exists()
+                && std::fs::read_to_string(&cp_path)
+                    .ok()
+                    .and_then(|t| CheckpointEnvelope::parse(&t).ok())
+                    .map(|env| !env.is_post_quantum())
+                    .unwrap_or(false);
+            let needs_v1_format_upgrade = inspect_htt_state(&path)
+                .map(|st| st.format_version < horon::format::VERSION)
+                .unwrap_or(false);
+            if needs_legacy_cp_upgrade || needs_v1_format_upgrade {
+                let ed_pk = ed25519_dalek::SigningKey::from_bytes(&signing_seed)
+                    .verifying_key()
+                    .to_bytes();
+                let policy = PqUpgradePolicy::new(&origin, pq_kp.clone())
+                    .with_legacy_ed25519_pubkey(ed_pk);
+                let _ = Horon::upgrade_to_pq(&path, &policy);
+            }
+        }
         let cfg = HoronConfig {
             semantic_dims: schema.horon_dims(),
             auto_compact_threshold: 0,
@@ -933,7 +959,17 @@ impl CustomHoronTopology {
             .map_err(|e| format!("read {:?}: {}", self.path, e))?;
 
         let cp = SignedCheckpoint::sign(&self.origin, epoch, next_seq, &payload, &self.signing_seed);
-        let x_sig = sign_full_ed25519(&self.signing_seed, &payload);
+        let pq_kp = PqSigningKeypair::derive_from_ed25519(
+            self.signing_seed,
+            format!("custom-topo-checkpoint:{}", self.origin).as_bytes(),
+        );
+        let pq_cp = guard
+            .seal_pq_checkpoint(&self.origin, &pq_kp, None)
+            .map_err(|e| format!("horon seal_pq_checkpoint failed: {}", e))?;
+        let ed_sig = sign_full_ed25519(&self.signing_seed, &payload);
+        let pq_sig = sign_full_hybrid_pqc(&pq_kp.to_hybrid_seed(), &payload)
+            .map_err(|e| format!("horon sign_full_hybrid_pqc failed: {}", e))?;
+        let x_sig = format!("{}, {}", ed_sig, pq_sig);
         let ed_pk = ed25519_dalek::SigningKey::from_bytes(&self.signing_seed)
             .verifying_key()
             .to_bytes();
@@ -952,6 +988,8 @@ impl CustomHoronTopology {
             pq_alg: crate::pq_crypto::ALG_HYBRID_ED25519_MLDSA65.to_string(),
             pq_public_key_hex: String::new(),
             pq_signature_hex: String::new(),
+            pq_public_key_gsp1: pq_kp.verifying_key().to_gsp1(),
+            checkpoint_v2_note: pq_cp.to_note(),
         };
         let hybrid_seed = crate::pq_crypto::hybrid_seed_from_ed25519(
             &self.signing_seed,

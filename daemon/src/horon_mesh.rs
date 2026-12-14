@@ -40,9 +40,10 @@ use std::sync::Mutex;
 use ed25519_dalek::SigningKey;
 use g_math::fixed_point::Q64_64 as FixedPoint;
 use horon::{
-    sign_full_ed25519, AggregationNorm, AxisObjective, FsckStatus, Horon, HoronConfig, HoronReader,
-    MetaPredicate, ObjectiveDirection, QueryReceipt, RankedCandidate, SignedCheckpoint,
-    StratifiedQuery, StratifiedQueryResponse,
+    default_checkpoint_path, inspect_htt_state, sign_full_ed25519, sign_full_hybrid_pqc,
+    AggregationNorm, AxisObjective, CheckpointEnvelope, FsckStatus, Horon, HoronConfig,
+    HoronReader, MetaPredicate, ObjectiveDirection, PqSigningKeypair, PqUpgradePolicy,
+    QueryReceipt, RankedCandidate, SignedCheckpoint, StratifiedQuery, StratifiedQueryResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1013,6 +1014,12 @@ pub struct TopologyCheckpointBundle {
     /// Hybrid signature over `note` + `sha256` (`ed25519_sig[64] || mldsa65_sig[3309]`, hex).
     #[serde(default)]
     pub pq_signature_hex: String,
+    /// Canonical Geodineum PQC verifying key (`gsp1:<base64(1984B)>`) matching `horon 0.21` / `geomesh-pq`.
+    #[serde(default)]
+    pub pq_public_key_gsp1: String,
+    /// Canonical `horon-checkpoint-v2` C2SP signed note (`hybrid-pqc=gsg1:...` + `sha3_256`).
+    #[serde(default)]
+    pub checkpoint_v2_note: String,
 }
 
 impl TopologyCheckpointBundle {
@@ -1069,6 +1076,26 @@ impl HoronTopologyProjection {
                     .map_err(|e| format!("failed to create topology dir {:?}: {}", parent, e))?;
             }
         }
+        let origin = origin.into();
+        let pq_kp = PqSigningKeypair::derive_from_ed25519(signing_seed, b"horon-checkpoint-mldsa65");
+        if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            let cp_path = default_checkpoint_path(&path);
+            let needs_legacy_cp_upgrade = cp_path.exists()
+                && std::fs::read_to_string(&cp_path)
+                    .ok()
+                    .and_then(|t| CheckpointEnvelope::parse(&t).ok())
+                    .map(|env| !env.is_post_quantum())
+                    .unwrap_or(false);
+            let needs_v1_format_upgrade = inspect_htt_state(&path)
+                .map(|st| st.format_version < horon::format::VERSION)
+                .unwrap_or(false);
+            if needs_legacy_cp_upgrade || needs_v1_format_upgrade {
+                let ed_pk = SigningKey::from_bytes(&signing_seed).verifying_key().to_bytes();
+                let policy = PqUpgradePolicy::new(&origin, pq_kp.clone())
+                    .with_legacy_ed25519_pubkey(ed_pk);
+                let _ = Horon::upgrade_to_pq(&path, &policy);
+            }
+        }
         let cfg = HoronConfig {
             semantic_dims: MESH_SEMANTIC_DIMS as u8,
             auto_compact_threshold: 0,
@@ -1094,7 +1121,7 @@ impl HoronTopologyProjection {
 
         Ok(Self {
             path,
-            origin: origin.into(),
+            origin,
             horon: Mutex::new(horon),
             entity_cache: Mutex::new(cache),
             last_valkey_watermark: Mutex::new(None),
@@ -1684,7 +1711,19 @@ impl HoronTopologyProjection {
         let payload = std::fs::read(&self.path)
             .map_err(|e| format!("failed to read {:?}: {}", self.path, e))?;
         let cp = SignedCheckpoint::sign(&self.origin, epoch, next_seq, &payload, &self.signing_seed);
-        let x_sig = sign_full_ed25519(&self.signing_seed, &payload);
+        let pq_kp = PqSigningKeypair::derive_from_ed25519(
+            self.signing_seed,
+            b"horon-checkpoint-mldsa65",
+        );
+        let pq_cp = guard
+            .seal_pq_checkpoint(&self.origin, &pq_kp, None)
+            .map_err(|e| format!("horon seal_pq_checkpoint failed: {}", e))?;
+        // Emit dual-header X-Horon-Signature for zero-downtime rollout:
+        // legacy Ed25519 pullers read ed25519=, HybridPq pullers require hybrid-pqc=gsg1:...
+        let ed_sig = sign_full_ed25519(&self.signing_seed, &payload);
+        let pq_sig = sign_full_hybrid_pqc(&pq_kp.to_hybrid_seed(), &payload)
+            .map_err(|e| format!("horon sign_full_hybrid_pqc failed: {}", e))?;
+        let x_sig = format!("{}, {}", ed_sig, pq_sig);
         let pub_hex = hex_encode(&self.public_key_bytes());
 
         let mut bundle = TopologyCheckpointBundle {
@@ -1701,6 +1740,8 @@ impl HoronTopologyProjection {
             pq_alg: crate::pq_crypto::ALG_HYBRID_ED25519_MLDSA65.to_string(),
             pq_public_key_hex: String::new(),
             pq_signature_hex: String::new(),
+            pq_public_key_gsp1: pq_kp.verifying_key().to_gsp1(),
+            checkpoint_v2_note: pq_cp.to_note(),
         };
         let hybrid_seed = crate::pq_crypto::hybrid_seed_from_ed25519(
             &self.signing_seed,

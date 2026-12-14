@@ -1197,17 +1197,20 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horon"
-version = "0.20.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28f257cc2757ec8183c06468ecb8134f69cccef83ff96fe561a8e02e09294259"
+checksum = "93aae8c05d020cd0eaeb9a49d8387b64875b4c5d4878298da24be6f617fcf30a"
 dependencies = [
  "crc32fast",
  "ed25519-dalek",
  "g_math",
+ "getrandom 0.2.17",
  "horon-engine",
  "libc",
  "log",
  "memmap2",
+ "ml-dsa",
+ "sha3 0.10.9",
  "zstd",
 ]
 
