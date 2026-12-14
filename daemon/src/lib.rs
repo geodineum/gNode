@@ -19,6 +19,9 @@ pub mod geometric_precision;
 // Post-Quantum Cryptography (FIPS 204 ML-DSA-65 / Dilithium, FIPS 203 ML-KEM-768 / Kyber, Hybrid, HMAC-SHA3-256)
 pub mod pq_crypto;
 
+// Native ValKey TLS / mTLS (`rediss://`) configuration & validation
+pub mod valkey_tls;
+
 // Custom Spatial Horon Topologies (users, actions, logs-anomalies, ...)
 pub mod custom_topology;
 

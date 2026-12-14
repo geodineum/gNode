@@ -38,9 +38,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::daemon::Command;
-use crate::ext_author::AUTHOR_PUBKEY;
+use crate::ext_author::{AuthorKeyEntry, AUTHOR_KEYSET, AUTHOR_PUBKEY};
 use crate::ext_verify::{
-    verify_worker_extension_with_key, VerifiedWorkerExtension, WorkerLimits, WorkerMode,
+    require_pq_from_env, verify_worker_extension_with_key, verify_worker_extension_with_keyset,
+    VerifiedWorkerExtension, WorkerLimits, WorkerMode,
 };
 use crate::integration::handlers::types::CommandResult;
 
@@ -696,11 +697,13 @@ impl Drop for SupervisedExtension {
     }
 }
 
-/// Manages Ed25519-verified, kernel-isolated out-of-process extension workers.
+/// Manages Ed25519 / hybrid ML-DSA-65 verified, kernel-isolated out-of-process extension workers.
 pub struct ExtensionSupervisor {
     staging_dir: PathBuf,
     _owned_temp_dir: Option<tempfile::TempDir>,
     pubkey: [u8; 32],
+    keyset: Option<&'static [AuthorKeyEntry]>,
+    require_pq: bool,
     circuit_threshold: u32,
     circuit_cooldown: Duration,
     extensions: RwLock<HashMap<String, Arc<SupervisedExtension>>>,
@@ -709,9 +712,12 @@ pub struct ExtensionSupervisor {
 
 impl ExtensionSupervisor {
     /// Create a supervisor backed by an atomic daemon-owned `0700` temp directory
-    /// (`mkdtemp`), eliminating predictable `/tmp` pre-creation races.
+    /// verifying against the versioned `AUTHOR_KEYSET` (honoring `GNODE_EXT_REQUIRE_PQ`).
     pub fn new_ephemeral() -> Result<Self, String> {
-        Self::with_pubkey_ephemeral(AUTHOR_PUBKEY)
+        let mut sup = Self::with_pubkey_ephemeral(AUTHOR_PUBKEY)?;
+        sup.keyset = Some(AUTHOR_KEYSET);
+        sup.require_pq = require_pq_from_env();
+        Ok(sup)
     }
 
     /// Create an ephemeral `0700` supervisor verifying against an explicit Ed25519 public key.
@@ -731,6 +737,8 @@ impl ExtensionSupervisor {
             staging_dir,
             _owned_temp_dir: Some(td),
             pubkey,
+            keyset: None,
+            require_pq: false,
             circuit_threshold: DEFAULT_CIRCUIT_THRESHOLD,
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             extensions: RwLock::new(HashMap::new()),
@@ -738,9 +746,12 @@ impl ExtensionSupervisor {
         })
     }
 
-    /// Create a supervisor using the baked-in `AUTHOR_PUBKEY` at an explicit directory.
+    /// Create a supervisor using the versioned `AUTHOR_KEYSET` at an explicit directory.
     pub fn new(staging_dir: impl AsRef<Path>) -> Result<Self, String> {
-        Self::with_pubkey(staging_dir, AUTHOR_PUBKEY)
+        let mut sup = Self::with_pubkey(staging_dir, AUTHOR_PUBKEY)?;
+        sup.keyset = Some(AUTHOR_KEYSET);
+        sup.require_pq = require_pq_from_env();
+        Ok(sup)
     }
 
     /// Create a supervisor verifying extensions against an explicit 32-byte Ed25519 public key.
@@ -758,6 +769,8 @@ impl ExtensionSupervisor {
             staging_dir: dir,
             _owned_temp_dir: None,
             pubkey,
+            keyset: None,
+            require_pq: false,
             circuit_threshold: DEFAULT_CIRCUIT_THRESHOLD,
             circuit_cooldown: DEFAULT_CIRCUIT_COOLDOWN,
             extensions: RwLock::new(HashMap::new()),
@@ -772,15 +785,24 @@ impl ExtensionSupervisor {
         self
     }
 
-    /// Verify a format-v2 extension directory against `self.pubkey`, stage an
-    /// immutable `0500` copy of its worker binary, and register its commands
+    /// Verify a format-v2 extension directory against `self.keyset` (or `self.pubkey`),
+    /// stage an immutable `0500` copy of its worker binary, and register its commands
     /// (refusing any command that shadows `reserved_commands` or another extension).
     pub fn load_extension_dir(
         &self,
         ext_dir: &Path,
         reserved_commands: &HashSet<String>,
     ) -> Result<Vec<String>, String> {
-        let verified = verify_worker_extension_with_key(ext_dir, &self.pubkey)?;
+        let verified = match self.keyset {
+            Some(ks) => {
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                verify_worker_extension_with_keyset(ext_dir, ks, now_s, self.require_pq)?
+            }
+            None => verify_worker_extension_with_key(ext_dir, &self.pubkey)?,
+        };
         self.register_verified(verified, reserved_commands)
     }
 
@@ -1055,16 +1077,31 @@ pub fn dispatch_supervised_command(
 }
 
 /// Strict allowlist of ValKey Lua functions an out-of-process worker may invoke
-/// through host-mediated RPC (`valkey_fcall`). Never permits admin/ACL/topology writes.
+/// through host-mediated RPC (`valkey_fcall`). Never permits admin/ACL/system writes.
 fn is_allowed_worker_fcall(func: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
+    const PREFIXES: [&str; 7] = [
         "GNODE_ASSET_",
         "GNODE_CACHE_",
         "GNODE_CORE_",
         "GNODE_HASH_",
         "GNODE_CONTENT_",
+        "GNODE_REGISTRY_",
+        "GNODE_CROSS_",
     ];
-    PREFIXES.iter().any(|p| func.starts_with(p))
+    const EXPLICIT_TOPO: [&str; 9] = [
+        "GNODE_TOPO_CREATE",
+        "GNODE_TOPO_DELETE",
+        "GNODE_TOPO_LIST",
+        "GNODE_TOPO_STATS",
+        "GNODE_TOPO_EXISTS",
+        "GNODE_TOPO_GET_ENTITY",
+        "GNODE_TOPO_GET_ENTITIES",
+        "GNODE_TOPO_GET_EDGE",
+        "GNODE_TOPO_GET_EDGES",
+    ];
+    let allowed = PREFIXES.iter().any(|p| func.starts_with(p))
+        || EXPLICIT_TOPO.contains(&func);
+    allowed
         && func
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')

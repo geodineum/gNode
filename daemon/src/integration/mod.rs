@@ -118,6 +118,8 @@ pub mod tenant_guard;
 // Owns a shared tokio runtime + redis Client. See module doc-comment
 // for the Concurrent vs Ordered design rationale.
 pub mod concurrent_lane;
+// Ordered-lane per-command socket timeout & per-tenant bulkhead.
+pub mod ordered_lane;
 // The response-polling contract both lanes write through, so neither can
 // diverge from it independently.
 pub mod response_key;

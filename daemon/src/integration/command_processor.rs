@@ -1230,15 +1230,28 @@ pub fn process_command_batch(
             }
 
             // Synchronous (Ordered lane, or Concurrent fallback) dispatch.
+            // Lane::Ordered enforces per-command socket timeouts and a per-tenant
+            // bulkhead so a stalled handler never starves other tenants.
             let handler_opt = registry.get_handler(&command.command);
             let started = std::time::Instant::now();
+            let effective_site = crate::integration::tenant_guard::tenant_of_stream(stream_key).unwrap_or(site_id);
             let result = match (refused, handler_opt) {
                 (Some(no), _) => no,
                 (None, Some(handler)) => {
                     if debug_level >= LogLevel::Info {
                         info!("Found registered handler for command: {}", command.command);
                     }
-                    handler(&command, conn, crate::integration::tenant_guard::tenant_of_stream(stream_key).unwrap_or(site_id), debug_mode)
+                    if matches!(lane, crate::integration::handlers::types::Lane::Ordered) {
+                        crate::integration::ordered_lane::execute_ordered(
+                            *handler,
+                            &command,
+                            conn,
+                            effective_site,
+                            debug_mode,
+                        )
+                    } else {
+                        handler(&command, conn, effective_site, debug_mode)
+                    }
                 },
                 (None, None) => {
                     unknown_command_error(&command.command)

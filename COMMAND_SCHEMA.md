@@ -2,8 +2,8 @@
 
 Definitive reference for all daemon commands and ValKey Lua functions.
 
-**Base daemon**: 51 commands, 23 Lua libraries (210 functions)
-**With CMS extension** (standalone out-of-process `gnode-cms-worker` via `GNODE_EXT_WORKER_DIR`, or `--features legacy-inprocess-cms`): 70 commands, 24 Lua libraries (220 functions)
+**Base daemon**: 52 commands, 23 Lua libraries (210 functions)
+**With CMS extension** (standalone out-of-process `gnode-cms-worker` via `GNODE_EXT_WORKER_DIR`, or `--features legacy-inprocess-cms`): 71 commands, 24 Lua libraries (220 functions)
 
 > Counting basis — *commands* = one canonical command per row in Part 1
 > (the uppercase / camelCase / short forms are aliases, not separate
@@ -279,16 +279,17 @@ Source: `daemon/src/integration/handlers/config.rs`
 
 ---
 
-### Direct Channel (4 commands)
+### Direct Channel (5 commands)
 
 Source: `daemon/src/integration/handlers/direct_channel.rs`
 
 | Command | Aliases | Parameters | Returns | Description |
 |---------|---------|------------|---------|-------------|
-| `channel_open` | `direct_provision` | `{target_site: string, mode?: "temporary"\|"persistent", ttl_seconds?: int, metadata?: object}` | `{channel_id, stream_key, mode, expires_at}` | Open a direct inter-service channel |
+| `channel_open` | `direct_provision` | `{target_site: string, mode?: "temporary"\|"persistent", ttl_seconds?: int, metadata?: object, pq_encapsulation_key_hex?: string, target_pq_encapsulation_key_hex?: string}` | `{channel_id, stream_key, mode, expires_at, pq_encryption?}` | Open a direct inter-service channel (with optional 1-RTT ML-KEM-768 session key sealing) |
 | `channel_close` | `direct_close` | `{channel_id: string}` | `{ok, deleted_keys}` | Close and clean up a channel |
 | `channel_info` | `direct_info` | `{channel_id: string}` | `{channel_id, source, target, mode, stream_info}` | Get channel metadata |
 | `channel_list` | `direct_list` | `{site_filter?: string, env_filter?: string}` | Array of channel metadata | List direct channels |
+| `pq_handshake` | `PQ_HANDSHAKE` | `{channel_id: string, pq_encapsulation_key_hex: string, target_pq_encapsulation_key_hex?: string, target_site?: string, environment?: string}` | `{channel_id, source_site, target_site, environment, pq_encryption}` | Perform a 1-RTT NIST FIPS 203 ML-KEM-768 post-quantum key-encapsulation handshake / re-key |
 
 ---
 
@@ -805,9 +806,9 @@ Asset storage and bundle manifest management.
 
 | Tier | Libraries | Functions | Commands |
 |------|-----------|-----------|----------|
-| Base | 23 | 210 | 51 |
+| Base | 23 | 210 | 52 |
 | CMS (default companion) | 1 | 10 | 19 |
-| **Total (core + CMS)** | **24** | **220** | **70** |
+| **Total (core + CMS)** | **24** | **220** | **71** |
 
 Additional signed extensions are commercial and load from `$GNODE_EXT_DIR`;
 they contribute their own libraries, functions, and commands and are

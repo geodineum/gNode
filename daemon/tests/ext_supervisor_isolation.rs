@@ -562,3 +562,146 @@ limits:
         assert_ne!(blocked.status, "ok", "get_env must be refused inside CMS worker");
     }
 }
+
+#[test]
+fn versioned_author_keyset_rotation_sunset_revocation_and_standalone_money_worker() {
+    use gnode::ext_author::{AuthorKeyEntry, AuthorKeyStatus};
+    use gnode::ext_verify::{
+        sign_worker_extension, sign_worker_extension_pq, verify_worker_extension_with_keyset,
+    };
+    use gnode::pq_crypto::mldsa65_generate;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let old_seed = [0x11u8; 32];
+    let old_pk = SigningKey::from_bytes(&old_seed).verifying_key().to_bytes();
+    let new_seed = [0x22u8; 32];
+    let new_pk = SigningKey::from_bytes(&new_seed).verifying_key().to_bytes();
+    let (new_pq_seed, new_pq_pk) = mldsa65_generate();
+    let rev_seed = [0x33u8; 32];
+    let rev_pk = SigningKey::from_bytes(&rev_seed).verifying_key().to_bytes();
+
+    // Leak into 'static for test keyset slice (tiny test-only 1952B allocation).
+    let new_pq_pk_static: &'static [u8] = Box::leak(new_pq_pk.into_boxed_slice());
+
+    let keyset = [
+        AuthorKeyEntry {
+            key_id: "key-old",
+            ed25519_pubkey: old_pk,
+            mldsa65_pubkey: None,
+            status: AuthorKeyStatus::Deprecated {
+                sunset_epoch_s: Some(2_000),
+            },
+        },
+        AuthorKeyEntry {
+            key_id: "key-new-pq",
+            ed25519_pubkey: new_pk,
+            mldsa65_pubkey: Some(new_pq_pk_static),
+            status: AuthorKeyStatus::Active,
+        },
+        AuthorKeyEntry {
+            key_id: "key-revoked",
+            ed25519_pubkey: rev_pk,
+            mldsa65_pubkey: None,
+            status: AuthorKeyStatus::Revoked,
+        },
+    ];
+
+    // 1. Old key passes before sunset (t=1500), fails at/after sunset (t=2000)
+    let old_ext = build_signed_ext(
+        tmp.path(),
+        "rot_old",
+        "persistent",
+        &["ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 500\n",
+        &old_seed,
+    );
+    assert!(verify_worker_extension_with_keyset(&old_ext, &keyset, 1_500, false).is_ok());
+    assert!(verify_worker_extension_with_keyset(&old_ext, &keyset, 2_000, false).is_err());
+
+    // 2. Revoked key always fails closed
+    let rev_ext = build_signed_ext(
+        tmp.path(),
+        "rot_revoked",
+        "persistent",
+        &["ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 500\n",
+        &rev_seed,
+    );
+    assert!(verify_worker_extension_with_keyset(&rev_ext, &keyset, 1_500, false).is_err());
+
+    // 3. New key with require_pq=true fails without extension.pq.sig, passes once signed
+    let new_ext = build_signed_ext(
+        tmp.path(),
+        "rot_new_pq",
+        "persistent",
+        &["ext_echo"],
+        "  max_memory_mb: 64\n  timeout_ms: 500\n",
+        &new_seed,
+    );
+    assert!(verify_worker_extension_with_keyset(&new_ext, &keyset, 2_500, true).is_err());
+    let pq_sig = sign_worker_extension_pq(&new_ext, &new_pq_seed).unwrap();
+    std::fs::write(new_ext.join("extension.pq.sig"), pq_sig).unwrap();
+    assert!(verify_worker_extension_with_keyset(&new_ext, &keyset, 2_500, true).is_ok());
+
+    // 4. If standalone gnode-money-worker binary is present, run live exact Q64.64 money_sum out-of-process!
+    let money_bin = std::path::Path::new("/home/august/gh/pro/gNode/gNode-MONEY/worker/target/release/gnode-money-worker");
+    if money_bin.is_file() {
+        let mdir = tmp.path().join("money_standalone");
+        std::fs::create_dir_all(mdir.join("bin")).unwrap();
+        let dst = mdir.join("bin/gnode-money-worker");
+        std::fs::copy(money_bin, &dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = r#"format_version: 2
+name: money_standalone
+version: "2.0.0"
+description: "Standalone out-of-process g_math 0.8.0 money worker"
+worker_binary: bin/gnode-money-worker
+worker_mode: persistent
+enabled: true
+commands:
+  - money_parse
+  - money_sum
+  - money_lines
+  - money_allocate
+limits:
+  max_memory_mb: 128
+  max_cpu_secs: 5
+  timeout_ms: 2000
+  max_output_bytes: 1048576
+"#;
+        std::fs::write(mdir.join("extension.yaml"), manifest).unwrap();
+        let sig = sign_worker_extension(&mdir, &new_seed).unwrap();
+        std::fs::write(mdir.join("extension.sig"), sig).unwrap();
+        let pq_sig = sign_worker_extension_pq(&mdir, &new_pq_seed).unwrap();
+        std::fs::write(mdir.join("extension.pq.sig"), pq_sig).unwrap();
+
+        assert!(verify_worker_extension_with_keyset(&mdir, &keyset, 2_500, true).is_ok());
+        let sup = ExtensionSupervisor::with_pubkey(tmp.path().join("stage_money"), new_pk).unwrap();
+        sup.load_extension_dir(&mdir, &HashSet::new()).unwrap();
+
+        let sum = sup
+            .dispatch(
+                &make_cmd(
+                    "m1",
+                    "money_sum",
+                    "pearlforming_com",
+                    json!({ "values": ["12.34", "0.66", "100.00"], "currency": "EUR" }),
+                ),
+                "pearlforming_com",
+            )
+            .unwrap();
+        assert_eq!(sum.status, "ok", "money_sum failed: {:?}", sum.error);
+        let res = sum.result.unwrap();
+        let total = res
+            .get("sum")
+            .or_else(|| res.get("total"))
+            .or_else(|| res.get("formatted"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert_eq!(total, "113.00", "exact decimal sum expected, got: {}", res);
+    }
+}

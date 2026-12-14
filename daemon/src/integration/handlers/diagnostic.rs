@@ -247,14 +247,17 @@ pub fn handle_security_status(
         debug!("Handling security_status command: {}", command.id);
     }
 
+    let tls_posture = crate::valkey_tls::ValKeyTlsConfig::from_env().posture_summary();
+    let ordered_posture = crate::integration::ordered_lane::global_bulkhead().telemetry();
     CommandResult::success(json!({
         "security_status": {
             "valkey_auth": "enabled",
-            "tls": "not_configured",
+            "tls": tls_posture,
             "access_control": "acl_per_site",
             "audit_logging": "receipt_stream",
             "security_level": "post_quantum_hybrid",
-            "pq_crypto": crate::pq_crypto::pq_posture_summary()
+            "pq_crypto": crate::pq_crypto::pq_posture_summary(),
+            "ordered_lane": ordered_posture
         }
     }))
 }
@@ -427,14 +430,17 @@ pub fn handle_security_status_async<'a>(
             debug!("Handling async security_status command: {}", command.id);
         }
 
+        let tls_posture = crate::valkey_tls::ValKeyTlsConfig::from_env().posture_summary();
+        let ordered_posture = crate::integration::ordered_lane::global_bulkhead().telemetry();
         CommandResult::success(json!({
             "security_status": {
                 "valkey_auth": "enabled",
-                "tls": "not_configured",
+                "tls": tls_posture,
                 "access_control": "acl_per_site",
                 "audit_logging": "receipt_stream",
                 "security_level": "post_quantum_hybrid",
-                "pq_crypto": crate::pq_crypto::pq_posture_summary()
+                "pq_crypto": crate::pq_crypto::pq_posture_summary(),
+                "ordered_lane": ordered_posture
             },
             "async": true
         }))

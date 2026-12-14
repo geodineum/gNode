@@ -428,6 +428,130 @@ pub fn open_envelope(
     Ok(sha3_keystream_xor(&enc_key, &nonce, &ciphertext))
 }
 
+/// Authenticated encrypted direct-channel frame (byte-identical to `gNode-ClientRS`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqChannelFrame {
+    pub alg: String,
+    pub channel_id: String,
+    pub seq: u64,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+    pub mac_hex: String,
+}
+
+/// Seal a direct-channel payload under a 32-byte ML-KEM-768 derived session key.
+/// AAD binds `(channel_id, seq)` to prevent replay and cross-channel splice attacks.
+pub fn seal_channel_payload(
+    session_key: &[u8; 32],
+    channel_id: &str,
+    seq: u64,
+    plaintext: &[u8],
+) -> PqChannelFrame {
+    let aad = format!("gnode-direct-channel-v1|{}|{}", channel_id, seq);
+    let mut nonce = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+
+    let (enc_key, mac_key) = derive_envelope_keys(session_key, &nonce, aad.as_bytes());
+    let ciphertext = sha3_keystream_xor(&enc_key, &nonce, plaintext);
+
+    let mut mac_input = Vec::with_capacity(aad.len() + nonce.len() + ciphertext.len() + 24);
+    mac_input.extend_from_slice(b"gnode-pq-env-v1|");
+    mac_input.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    mac_input.extend_from_slice(aad.as_bytes());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ciphertext);
+    let mac = hmac_sha3_256(&mac_key, &mac_input);
+
+    PqChannelFrame {
+        alg: "sha3-256-etm".to_string(),
+        channel_id: channel_id.to_string(),
+        seq,
+        nonce_hex: hex::encode(nonce),
+        ciphertext_hex: hex::encode(ciphertext),
+        mac_hex: hex::encode(mac),
+    }
+}
+
+/// Open and authenticate a [`PqChannelFrame`], enforcing exact `channel_id` and `expected_seq`.
+pub fn open_channel_payload(
+    session_key: &[u8; 32],
+    channel_id: &str,
+    expected_seq: u64,
+    frame: &PqChannelFrame,
+) -> Result<Vec<u8>, String> {
+    if frame.channel_id != channel_id || frame.seq != expected_seq {
+        return Err(format!(
+            "direct channel frame mismatch (expected {}/{}, got {}/{})",
+            channel_id, expected_seq, frame.channel_id, frame.seq
+        ));
+    }
+    let nonce_vec =
+        hex::decode(&frame.nonce_hex).map_err(|e| format!("invalid nonce_hex: {}", e))?;
+    let nonce: [u8; 24] = nonce_vec
+        .try_into()
+        .map_err(|_| "nonce must be 24 bytes".to_string())?;
+    let ciphertext = hex::decode(&frame.ciphertext_hex)
+        .map_err(|e| format!("invalid ciphertext_hex: {}", e))?;
+    let mac = hex::decode(&frame.mac_hex).map_err(|e| format!("invalid mac_hex: {}", e))?;
+
+    let aad = format!("gnode-direct-channel-v1|{}|{}", channel_id, expected_seq);
+    let (enc_key, mac_key) = derive_envelope_keys(session_key, &nonce, aad.as_bytes());
+
+    let mut mac_input = Vec::with_capacity(aad.len() + nonce.len() + ciphertext.len() + 24);
+    mac_input.extend_from_slice(b"gnode-pq-env-v1|");
+    mac_input.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    mac_input.extend_from_slice(aad.as_bytes());
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ciphertext);
+
+    if !hmac_sha3_256_verify(&mac_key, &mac_input, &mac) {
+        return Err("direct channel frame MAC authentication failed".into());
+    }
+    Ok(sha3_keystream_xor(&enc_key, &nonce, &ciphertext))
+}
+
+/// Perform a 1-RTT ML-KEM-768 direct-channel session key handshake:
+/// generates a fresh 32-byte random channel session key and seals it to the caller's
+/// (and optionally target's) ML-KEM-768 encapsulation key with channel-bound AAD.
+/// Plaintext session key material NEVER leaves RAM or enters ValKey.
+pub fn direct_channel_pq_handshake(
+    channel_id: &str,
+    source_site: &str,
+    target_site: &str,
+    environment: &str,
+    caller_ek_hex: &str,
+    target_ek_hex: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let caller_ek = hex::decode(caller_ek_hex.trim())
+        .map_err(|e| format!("invalid pq_encapsulation_key_hex: {}", e))?;
+    let mut session_key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut session_key);
+
+    let aad = format!(
+        "gnode-direct-channel-v1|{}|{}|{}|{}",
+        channel_id, source_site, target_site, environment
+    );
+    let sealed_caller = seal_envelope(&caller_ek, aad.as_bytes(), &session_key)?;
+    let sealed_target = match target_ek_hex {
+        Some(t_hex) if !t_hex.trim().is_empty() => {
+            let t_ek = hex::decode(t_hex.trim())
+                .map_err(|e| format!("invalid target_pq_encapsulation_key_hex: {}", e))?;
+            Some(seal_envelope(&t_ek, aad.as_bytes(), &session_key)?)
+        }
+        _ => None,
+    };
+
+    // Fingerprint of the session key (SHA3-256-16) for correlation without leaking key bytes.
+    let key_id = fingerprint_sha3_16(&session_key);
+    Ok(serde_json::json!({
+        "alg": format!("{}+sha3-256-etm", ALG_MLKEM768),
+        "key_id": key_id,
+        "aad": aad,
+        "sealed_for_caller": sealed_caller,
+        "sealed_for_target": sealed_target,
+    }))
+}
+
 /// Runtime crypto posture snapshot exposed by `security_status`.
 pub fn pq_posture_summary() -> serde_json::Value {
     serde_json::json!({
@@ -512,6 +636,41 @@ mod tests {
 
         // Tampered AAD must fail authentication
         assert!(open_envelope(&seed, b"wrong-aad", &env).is_err());
+    }
+
+    #[test]
+    fn direct_channel_pq_handshake_and_frame_encryption_roundtrip() {
+        let (caller_seed, caller_ek) = mlkem768_generate();
+        let (target_seed, target_ek) = mlkem768_generate();
+
+        let hs = direct_channel_pq_handshake(
+            "ch_pq_01",
+            "site_a",
+            "site_b",
+            "production",
+            &hex::encode(&caller_ek),
+            Some(&hex::encode(&target_ek)),
+        )
+        .unwrap();
+        let aad = hs["aad"].as_str().unwrap().as_bytes();
+        let env_caller: PqSealedEnvelope =
+            serde_json::from_value(hs["sealed_for_caller"].clone()).unwrap();
+        let env_target: PqSealedEnvelope =
+            serde_json::from_value(hs["sealed_for_target"].clone()).unwrap();
+
+        let k_caller = open_envelope(&caller_seed, aad, &env_caller).unwrap();
+        let k_target = open_envelope(&target_seed, aad, &env_target).unwrap();
+        assert_eq!(k_caller.len(), 32);
+        assert_eq!(k_caller, k_target, "both endpoints must derive identical 32-byte session key");
+
+        let sk: [u8; 32] = k_caller.try_into().unwrap();
+        let frame = seal_channel_payload(&sk, "ch_pq_01", 7, b"top-secret-stream-payload");
+        let plain = open_channel_payload(&sk, "ch_pq_01", 7, &frame).unwrap();
+        assert_eq!(plain, b"top-secret-stream-payload");
+
+        // Replay / wrong seq / wrong channel must fail closed
+        assert!(open_channel_payload(&sk, "ch_pq_01", 8, &frame).is_err());
+        assert!(open_channel_payload(&sk, "ch_other", 7, &frame).is_err());
     }
 
     #[test]

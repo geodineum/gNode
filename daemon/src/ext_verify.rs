@@ -14,7 +14,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ext_author::AUTHOR_PUBKEY;
+use crate::ext_author::{AuthorKeyEntry, AuthorKeyStatus, AUTHOR_KEYSET, AUTHOR_PUBKEY};
 
 /// Execution isolation mode for an out-of-process extension worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -151,6 +151,9 @@ struct ExtensionManifest {
     limits: WorkerLimits,
     #[serde(default = "default_true")]
     enabled: bool,
+    /// Optional `key_id` pinning verification to a specific entry in `AUTHOR_KEYSET`.
+    #[serde(default)]
+    signer_key_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -374,9 +377,206 @@ fn read_signature(ext_dir: &Path) -> Result<Signature, String> {
 }
 
 /// Verify a signed extension directory (either format v1 or format v2) against
-/// the baked-in `AUTHOR_PUBKEY`. Returns the verified extension name on success.
+/// the versioned `AUTHOR_KEYSET` (honoring `GNODE_EXT_REQUIRE_PQ=true`).
 pub fn verify_extension(ext_dir: &Path) -> Result<String, String> {
-    verify_extension_with_key(ext_dir, &AUTHOR_PUBKEY)
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let require_pq = require_pq_from_env();
+    verify_extension_with_keyset(ext_dir, AUTHOR_KEYSET, now_s, require_pq)
+}
+
+/// Whether `GNODE_EXT_REQUIRE_PQ` mandates hybrid ML-DSA-65 signatures.
+pub fn require_pq_from_env() -> bool {
+    std::env::var("GNODE_EXT_REQUIRE_PQ")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn key_entry_usable(entry: &AuthorKeyEntry, now_epoch_s: u64) -> Result<(), String> {
+    match entry.status {
+        AuthorKeyStatus::Active => Ok(()),
+        AuthorKeyStatus::Deprecated {
+            sunset_epoch_s: Some(sunset),
+        } if now_epoch_s >= sunset => Err(format!(
+            "author key '{}' passed deprecation sunset ({} >= {})",
+            entry.key_id, now_epoch_s, sunset
+        )),
+        AuthorKeyStatus::Deprecated { .. } => Ok(()),
+        AuthorKeyStatus::Revoked => Err(format!("author key '{}' is revoked", entry.key_id)),
+    }
+}
+
+fn verify_canonical_against_keyset(
+    ext_dir: &Path,
+    canonical: &str,
+    signature: &Signature,
+    signer_key_id: Option<&str>,
+    keyset: &[AuthorKeyEntry],
+    now_epoch_s: u64,
+    require_pq: bool,
+) -> Result<&'static str, String> {
+    let candidates: Vec<&AuthorKeyEntry> = match signer_key_id {
+        Some(kid) => {
+            let entry = keyset
+                .iter()
+                .find(|k| k.key_id == kid)
+                .ok_or_else(|| format!("unknown signer_key_id '{}'", kid))?;
+            key_entry_usable(entry, now_epoch_s)?;
+            vec![entry]
+        }
+        None => keyset
+            .iter()
+            .filter(|k| key_entry_usable(k, now_epoch_s).is_ok())
+            .collect(),
+    };
+
+    if candidates.is_empty() {
+        return Err("no active/non-expired keys in author keyset".into());
+    }
+
+    let mut last_err = String::from("signature rejected by every key in author keyset");
+    for entry in candidates {
+        let vk = match VerifyingKey::from_bytes(&entry.ed25519_pubkey) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("key '{}' invalid: {}", entry.key_id, e);
+                continue;
+            }
+        };
+        if vk.verify_strict(canonical.as_bytes(), signature).is_err() {
+            continue;
+        }
+        // Ed25519 verified! Now check ML-DSA-65 PQ signature when required or present.
+        let pq_sig_path = ext_dir.join("extension.pq.sig");
+        if require_pq || (entry.mldsa65_pubkey.is_some() && pq_sig_path.is_file()) {
+            let pq_pk = entry.mldsa65_pubkey.ok_or_else(|| {
+                format!(
+                    "PQ verification required, but author key '{}' has no ML-DSA-65 public key",
+                    entry.key_id
+                )
+            })?;
+            if !pq_sig_path.is_file() {
+                return Err(format!(
+                    "post-quantum extension.pq.sig required for author key '{}'",
+                    entry.key_id
+                ));
+            }
+            let pq_sig = std::fs::read(&pq_sig_path)
+                .map_err(|e| format!("read extension.pq.sig: {}", e))?;
+            if !crate::pq_crypto::mldsa65_verify(pq_pk, canonical.as_bytes(), &pq_sig) {
+                return Err(format!(
+                    "post-quantum ML-DSA-65 signature rejected for author key '{}'",
+                    entry.key_id
+                ));
+            }
+        }
+        return Ok(entry.key_id);
+    }
+    Err(last_err)
+}
+
+/// Verify a signed extension directory (v1 or v2) against a versioned [`AuthorKeyEntry`] slice.
+pub fn verify_extension_with_keyset(
+    ext_dir: &Path,
+    keyset: &[AuthorKeyEntry],
+    now_epoch_s: u64,
+    require_pq: bool,
+) -> Result<String, String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    if !manifest_path.is_file() {
+        return Err("extension.yaml missing".into());
+    }
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let signature = read_signature(ext_dir)?;
+
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    validate_identifier(&manifest.name)?;
+
+    let canonical = match &manifest.worker_binary {
+        Some(rel) => build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, rel)?.0,
+        None => build_canonical_hashes_v1(&manifest, &manifest_bytes, ext_dir)?,
+    };
+
+    verify_canonical_against_keyset(
+        ext_dir,
+        &canonical,
+        &signature,
+        manifest.signer_key_id.as_deref(),
+        keyset,
+        now_epoch_s,
+        require_pq,
+    )?;
+    Ok(manifest.name)
+}
+
+/// Strictly verify a format-v2 worker extension against a versioned [`AuthorKeyEntry`] slice.
+pub fn verify_worker_extension_with_keyset(
+    ext_dir: &Path,
+    keyset: &[AuthorKeyEntry],
+    now_epoch_s: u64,
+    require_pq: bool,
+) -> Result<VerifiedWorkerExtension, String> {
+    let manifest_path = ext_dir.join("extension.yaml");
+    if !manifest_path.is_file() {
+        return Err("extension.yaml missing".into());
+    }
+    let manifest_bytes =
+        std::fs::read(&manifest_path).map_err(|e| format!("read extension.yaml: {}", e))?;
+    let signature = read_signature(ext_dir)?;
+
+    let manifest: ExtensionManifest = serde_yaml::from_slice(&manifest_bytes)
+        .map_err(|e| format!("parse extension.yaml: {}", e))?;
+    validate_identifier(&manifest.name)?;
+    if !manifest.enabled {
+        return Err(format!("extension '{}' is disabled in manifest", manifest.name));
+    }
+    let worker_rel = manifest.worker_binary.clone().ok_or_else(|| {
+        format!(
+            "extension '{}' does not declare worker_binary (not a format-v2 out-of-process worker)",
+            manifest.name
+        )
+    })?;
+    if manifest.commands.is_empty() {
+        return Err(format!(
+            "worker extension '{}' declares no commands",
+            manifest.name
+        ));
+    }
+    for cmd in &manifest.commands {
+        validate_command_name(cmd)?;
+    }
+
+    let (canonical, bin_path, bin_hash, bin_bytes) =
+        build_canonical_hashes_v2(&manifest, &manifest_bytes, ext_dir, &worker_rel)?;
+
+    verify_canonical_against_keyset(
+        ext_dir,
+        &canonical,
+        &signature,
+        manifest.signer_key_id.as_deref(),
+        keyset,
+        now_epoch_s,
+        require_pq,
+    )?;
+
+    Ok(VerifiedWorkerExtension {
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        ext_dir: ext_dir.to_path_buf(),
+        worker_binary_rel: worker_rel,
+        worker_binary_path: bin_path,
+        worker_binary_sha256: bin_hash,
+        worker_binary_bytes: bin_bytes,
+        worker_mode: manifest.worker_mode,
+        commands: manifest.commands,
+        lua_libraries: manifest.lua_libraries,
+        limits: manifest.limits.clamped(),
+    })
 }
 
 /// Verify a signed extension directory (format v1 or v2) against an explicit

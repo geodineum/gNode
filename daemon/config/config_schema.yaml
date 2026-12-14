@@ -149,3 +149,72 @@ entries:
       Effective per-tenant cap on the unified consumer loop. Tune up
       for trusted high-traffic sites; tune down to harden against
       flood-starvation. GN-D2.03 closure (Tier-2 commit 2.1.c).
+
+  - key: GNODE_ORDERED_TIMEOUT_MS
+    type: int
+    default: 5000
+    mutable: true
+    description: >-
+      Hard per-command socket timeout (ms, clamped 250..=30000) enforced on
+      Lane::Ordered commands so a stalled handler never blocks other tenants.
+
+  - key: GNODE_ORDERED_BULKHEAD_THRESHOLD
+    type: int
+    default: 3
+    mutable: true
+    description: >-
+      Consecutive Ordered-lane timeouts per tenant before opening that tenant's
+      fail-fast Ordered bulkhead.
+
+  - key: GNODE_ORDERED_BULKHEAD_COOLDOWN_MS
+    type: int
+    default: 10000
+    mutable: true
+    description: >-
+      Duration (ms) a tenant's Ordered-lane bulkhead stays open after tripping.
+
+  - key: GNODE_RECEIPT_ALG
+    type: enum
+    values: ["hybrid-ed25519-mldsa65", "ml-dsa-65", "hmac-sha3-256", "ed25519"]
+    default: "hybrid-ed25519-mldsa65"
+    mutable: false
+    description: >-
+      Signature algorithm used when generating a new node receipt signing key.
+      Existing key files declare their own <alg>:<hex> prefix and remain valid.
+
+  - key: GNODE_EXT_REQUIRE_PQ
+    type: bool
+    default: false
+    mutable: false
+    description: >-
+      When true, requires both Ed25519 (extension.sig) and FIPS 204 ML-DSA-65
+      (extension.pq.sig) signatures on verified extensions.
+
+  - key: VALKEY_TLS
+    type: bool
+    default: false
+    mutable: false
+    description: >-
+      Enable native TLS (rediss://) on ValKey connections for zero-trust
+      deployments outside a WireGuard mesh.
+
+  - key: VALKEY_TLS_CA_FILE
+    type: path
+    default: ""
+    mutable: false
+    description: >-
+      Optional PEM CA certificate path for verifying the ValKey TLS server.
+
+  - key: VALKEY_TLS_CERT_FILE
+    type: path
+    default: ""
+    mutable: false
+    description: >-
+      Optional PEM client certificate path for ValKey mTLS (requires VALKEY_TLS_KEY_FILE).
+
+  - key: VALKEY_TLS_KEY_FILE
+    type: path
+    default: ""
+    mutable: false
+    description: >-
+      Optional PEM client private key path for ValKey mTLS (requires VALKEY_TLS_CERT_FILE).

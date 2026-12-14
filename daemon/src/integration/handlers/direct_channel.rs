@@ -34,6 +34,8 @@ pub fn register(
     handlers.insert("direct_info".to_string(), handle_channel_info as CommandHandlerFn);
     handlers.insert("channel_list".to_string(), handle_channel_list as CommandHandlerFn);
     handlers.insert("direct_list".to_string(), handle_channel_list as CommandHandlerFn);
+    handlers.insert("pq_handshake".to_string(), handle_pq_handshake as CommandHandlerFn);
+    handlers.insert("PQ_HANDSHAKE".to_string(), handle_pq_handshake as CommandHandlerFn);
 
     // Async handlers
     async_handlers.insert("channel_open".to_string(), handle_channel_open_async as AsyncCommandHandlerFn);
@@ -44,6 +46,8 @@ pub fn register(
     async_handlers.insert("direct_info".to_string(), handle_channel_info_async as AsyncCommandHandlerFn);
     async_handlers.insert("channel_list".to_string(), handle_channel_list_async as AsyncCommandHandlerFn);
     async_handlers.insert("direct_list".to_string(), handle_channel_list_async as AsyncCommandHandlerFn);
+    async_handlers.insert("pq_handshake".to_string(), handle_pq_handshake_async as AsyncCommandHandlerFn);
+    async_handlers.insert("PQ_HANDSHAKE".to_string(), handle_pq_handshake_async as AsyncCommandHandlerFn);
 
     // Descriptors
     descriptors.push(CommandDescriptor {
@@ -58,7 +62,9 @@ pub fn register(
                 "ttl_seconds": {"type": "integer", "description": "TTL for temporary channels (default 300)"},
                 "max_idle_seconds": {"type": "integer", "description": "Inactivity timeout (default 3600)"},
                 "environment": {"type": "string", "enum": ["testing", "staging", "acceptance", "production"], "default": "production", "description": "DTAP environment scope"},
-                "metadata": {"type": "object", "description": "Arbitrary channel metadata"}
+                "metadata": {"type": "object", "description": "Arbitrary channel metadata"},
+                "pq_encapsulation_key_hex": {"type": "string", "description": "Optional 1,184-byte ML-KEM-768 encapsulation key (hex) for 1-RTT PQ channel session key sealing"},
+                "target_pq_encapsulation_key_hex": {"type": "string", "description": "Optional target site 1,184-byte ML-KEM-768 encapsulation key (hex)"}
             },
             "required": ["target_site"]
         }),
@@ -138,6 +144,27 @@ pub fn register(
         async_capable: true,
         lane: Lane::Concurrent,
     });
+
+    descriptors.push(CommandDescriptor {
+        name: "pq_handshake",
+        category: "direct_channel",
+        description: "Perform a 1-RTT NIST FIPS 203 ML-KEM-768 post-quantum key-encapsulation handshake / re-key for a direct channel",
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "channel_id": {"type": "string", "description": "Direct channel identifier"},
+                "pq_encapsulation_key_hex": {"type": "string", "description": "Caller's 1,184-byte ML-KEM-768 encapsulation key (hex)"},
+                "target_pq_encapsulation_key_hex": {"type": "string", "description": "Optional peer 1,184-byte ML-KEM-768 encapsulation key (hex)"},
+                "target_site": {"type": "string"},
+                "environment": {"type": "string"}
+            },
+            "required": ["channel_id", "pq_encapsulation_key_hex"]
+        }),
+        returns_schema: json!({"type": "object", "properties": {"channel_id": {"type": "string"}, "pq_encryption": {"type": "object"}}}),
+        example: r#"{"cmd":"pq_handshake","params":{"channel_id":"ch_a1b2c3d4","pq_encapsulation_key_hex":"..."}}"#,
+        async_capable: true,
+        lane: Lane::Concurrent,
+    });
 }
 
 
@@ -211,12 +238,193 @@ pub fn handle_channel_open(
         ),
     }
 
+    let pq_caller_ek = command
+        .parameters
+        .get("pq_encapsulation_key_hex")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pq_target_ek = command
+        .parameters
+        .get("target_pq_encapsulation_key_hex")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     match crate::integration::direct::provision_channel(
         conn, ns, source_site, target_site, mode, ttl_seconds, &metadata, environment, debug_mode,
     ) {
-        Ok(result) => CommandResult::success(result),
+        Ok(mut result) => {
+            if let Some(caller_ek_hex) = pq_caller_ek {
+                let channel_id = result
+                    .get("channel_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ch_ephemeral")
+                    .to_string();
+                match crate::pq_crypto::direct_channel_pq_handshake(
+                    &channel_id,
+                    source_site,
+                    target_site,
+                    environment,
+                    caller_ek_hex,
+                    pq_target_ek,
+                ) {
+                    Ok(pq_bundle) => {
+                        if let Some(obj) = result.as_object_mut() {
+                            obj.insert("pq_encryption".to_string(), pq_bundle);
+                        }
+                    }
+                    Err(e) => {
+                        return CommandResult::error(format!(
+                            "Channel provisioned ({}) but ML-KEM-768 handshake failed: {}",
+                            channel_id, e
+                        ));
+                    }
+                }
+            }
+            CommandResult::success(result)
+        }
         Err(e) => CommandResult::error(format!("Failed to provision channel: {}", e)),
     }
+}
+
+/// 1-RTT ML-KEM-768 (FIPS 203) post-quantum key-encapsulation handshake / re-key
+/// for an existing direct channel or inter-service session.
+pub fn handle_pq_handshake(
+    command: &Command,
+    _conn: &mut Connection,
+    site_id: &str,
+    _debug_mode: bool,
+) -> CommandResult {
+    let channel_id = command
+        .parameters
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if channel_id.is_empty() {
+        return CommandResult::error("Missing required parameter: channel_id");
+    }
+    let caller_ek = match command
+        .parameters
+        .get("pq_encapsulation_key_hex")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ek) => ek,
+        None => return CommandResult::error("Missing required parameter: pq_encapsulation_key_hex"),
+    };
+    let target_ek = command
+        .parameters
+        .get("target_pq_encapsulation_key_hex")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_site = command
+        .parameters
+        .get("target_site")
+        .and_then(|v| v.as_str())
+        .unwrap_or("peer");
+    let environment = command
+        .parameters
+        .get("environment")
+        .and_then(|v| v.as_str())
+        .unwrap_or("production");
+    let source_site = if !site_id.is_empty() {
+        site_id
+    } else {
+        command.site_id.as_str()
+    };
+
+    match crate::pq_crypto::direct_channel_pq_handshake(
+        channel_id,
+        source_site,
+        target_site,
+        environment,
+        caller_ek,
+        target_ek,
+    ) {
+        Ok(pq_bundle) => CommandResult::success(json!({
+            "channel_id": channel_id,
+            "source_site": source_site,
+            "target_site": target_site,
+            "environment": environment,
+            "pq_encryption": pq_bundle,
+        })),
+        Err(e) => CommandResult::error(format!("ML-KEM-768 handshake failed: {}", e)),
+    }
+}
+
+pub fn handle_pq_handshake_async<'a>(
+    command: &'a Command,
+    _conn: &'a mut AsyncConnection,
+    site_id: &'a str,
+    _debug_mode: bool,
+) -> Pin<Box<dyn Future<Output = CommandResult> + Send + 'a>> {
+    Box::pin(async move {
+        let channel_id = command
+            .parameters
+            .get("channel_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if channel_id.is_empty() {
+            return CommandResult::error("Missing required parameter: channel_id");
+        }
+        let caller_ek = match command
+            .parameters
+            .get("pq_encapsulation_key_hex")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ek) => ek,
+            None => {
+                return CommandResult::error("Missing required parameter: pq_encapsulation_key_hex")
+            }
+        };
+        let target_ek = command
+            .parameters
+            .get("target_pq_encapsulation_key_hex")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_site = command
+            .parameters
+            .get("target_site")
+            .and_then(|v| v.as_str())
+            .unwrap_or("peer");
+        let environment = command
+            .parameters
+            .get("environment")
+            .and_then(|v| v.as_str())
+            .unwrap_or("production");
+        let source_site = if !site_id.is_empty() {
+            site_id
+        } else {
+            command.site_id.as_str()
+        };
+        match crate::pq_crypto::direct_channel_pq_handshake(
+            channel_id,
+            source_site,
+            target_site,
+            environment,
+            caller_ek,
+            target_ek,
+        ) {
+            Ok(pq_bundle) => CommandResult::success(json!({
+                "channel_id": channel_id,
+                "source_site": source_site,
+                "target_site": target_site,
+                "environment": environment,
+                "pq_encryption": pq_bundle,
+            })),
+            Err(e) => CommandResult::error(format!("ML-KEM-768 handshake failed: {}", e)),
+        }
+    })
 }
 
 /// Decide whether `caller_site` may close a direct channel described by `channel_info`.
