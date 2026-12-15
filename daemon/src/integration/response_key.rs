@@ -124,6 +124,66 @@ pub fn plan(command: &Command, fallback_site: &str, response: &Response) -> Opti
     })
 }
 
+/// Write a local command's keyed polling reply (`SET {site}:res:{id}`) and emit
+/// a signed PQ receipt beside it (`XADD {site}:gnode:receipts:{env}`).
+///
+/// Shared by synchronous local response paths (`command_processor`,
+/// `command_handler::process_command_unified_stream`, `pending_processor`) so
+/// every path writes the identical polling key + signed receipt and emits no
+/// legacy `t=r`/`t=br` stream entries.
+pub fn deliver_local_response(
+    conn: &mut redis::Connection,
+    command: &Command,
+    response: &Response,
+    stream_key: &str,
+    site_id: &str,
+    debug_mode: bool,
+) -> redis::RedisResult<Option<String>> {
+    let Some(plan) = plan(command, site_id, response) else {
+        return Ok(None);
+    };
+    let _: Option<String> = plan.command().query(conn)?;
+    let request_id = plan.request_id;
+    let response_key = plan.key;
+    let response_json = plan.json;
+    let key_site = if command.site_id.is_empty() {
+        site_id
+    } else {
+        &command.site_id
+    };
+    if debug_mode {
+        log::debug!("Wrote response to polling key: {}", response_key);
+    }
+
+    let now = crate::integration::receipt::now_ms();
+    let env = crate::integration::receipt::env_from_stream_key(stream_key)
+        .map(String::from)
+        .or_else(|| crate::integration::receipt::receipt_context().map(|c| c.environment.clone()));
+    if let (Some(env), Some(receipt)) = (
+        env,
+        crate::integration::receipt::signed_response_receipt(
+            &request_id,
+            &command.command,
+            &response.status,
+            response.error.clone(),
+            key_site,
+            &response_key,
+            &response_json,
+            now,
+        ),
+    ) {
+        match crate::integration::receipt::emit_receipt(conn, &receipt, &env, now) {
+            Ok(id) => crate::integration::receipt::log_first_emission(
+                &crate::integration::receipt::receipt_stream_key(key_site, &env),
+                &id,
+            ),
+            Err(e) => log::warn!("receipt emit failed for {}: {}", request_id, e),
+        }
+    }
+
+    Ok(Some(response_key))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

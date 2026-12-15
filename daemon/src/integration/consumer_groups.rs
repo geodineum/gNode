@@ -1569,12 +1569,14 @@ pub fn create_environment_stream_worker_dynamic(
                                                             batch_id: None,
                                                             sequence: None,
                                                         };
-                                                        let _ = crate::integration::send_response_with_routing(
-                                                            &mut conn, &err_response, current_unified_stream,
-                                                            "gNode", "daemon", &cmd.source_site, &cmd.source_node,
-                                                            &site_id_owned, debug_mode
+                                                        crate::integration::relay::reply::key_relay_verdict_with_receipt(
+                                                            &mut conn,
+                                                            cmd,
+                                                            &err_response,
+                                                            stream_site_id,
+                                                            current_unified_stream,
+                                                            "refused",
                                                         );
-                                                        crate::integration::relay::reply::key_relay_verdict(&mut conn, cmd, &err_response, stream_site_id);
                                                         continue; // Skip this relay, process next command
                                                     }
                                                 }
@@ -1663,26 +1665,29 @@ pub fn create_environment_stream_worker_dynamic(
                                                 relay_metrics.translated = relay_translated;
                                                 relay_telemetry.record_complete(relay_metrics, relay_success);
 
-                                                // Send relay-accepted acknowledgment to source
-                                                let ack_response = crate::daemon::Response {
-                                                    id: cmd.id.clone(),
-                                                    status: "ok".to_string(),
-                                                    result: Some(serde_json::json!({
-                                                        "relayed": true,
-                                                        "target_site": target_site_id,
-                                                        "target_entity": target_entity_id,
-                                                        "target_stream": target_stream_key
-                                                    })),
-                                                    error: None,
-                                                    timestamp: crate::integration::processor::stream_utils::current_timestamp(),
-                                                    batch_id: None,
-                                                    sequence: None,
-                                                };
-                                                let _ = crate::integration::send_response_with_routing(
-                                                    &mut conn, &ack_response, current_unified_stream,
-                                                    "gNode", "daemon", &cmd.source_site, &cmd.source_node,
-                                                    &site_id_owned, debug_mode
-                                                );
+                                                // Legacy `relayed: true` stream ack is retired by default (T-D);
+                                                // opt-in only via `GNODE_LEGACY_RELAY_ACK=true`.
+                                                if legacy_relay_ack_enabled() {
+                                                    let ack_response = crate::daemon::Response {
+                                                        id: cmd.id.clone(),
+                                                        status: "ok".to_string(),
+                                                        result: Some(serde_json::json!({
+                                                            "relayed": true,
+                                                            "target_site": target_site_id,
+                                                            "target_entity": target_entity_id,
+                                                            "target_stream": target_stream_key
+                                                        })),
+                                                        error: None,
+                                                        timestamp: crate::integration::processor::stream_utils::current_timestamp(),
+                                                        batch_id: None,
+                                                        sequence: None,
+                                                    };
+                                                    let _ = crate::integration::send_response_with_routing(
+                                                        &mut conn, &ack_response, current_unified_stream,
+                                                        "gNode", "daemon", &cmd.source_site, &cmd.source_node,
+                                                        &site_id_owned, debug_mode
+                                                    );
+                                                }
                                             },
                                             crate::integration::relay::RelayDecision::Local => {
                                                 // Target is this site: processed locally below, from this one resolution.
@@ -1704,12 +1709,14 @@ pub fn create_environment_stream_worker_dynamic(
                                                     batch_id: None,
                                                     sequence: None,
                                                 };
-                                                let _ = crate::integration::send_response_with_routing(
-                                                    &mut conn, &err_response, current_unified_stream,
-                                                    "gNode", "daemon", &cmd.source_site, &cmd.source_node,
-                                                    &site_id_owned, debug_mode
+                                                crate::integration::relay::reply::key_relay_verdict_with_receipt(
+                                                    &mut conn,
+                                                    cmd,
+                                                    &err_response,
+                                                    stream_site_id,
+                                                    current_unified_stream,
+                                                    "failed",
                                                 );
-                                                crate::integration::relay::reply::key_relay_verdict(&mut conn, cmd, &err_response, stream_site_id);
                                             },
                                             crate::integration::relay::RelayDecision::Error(ref e) => {
                                                 error!("Relay resolution error for '{}': {}", relay_target, e);
@@ -1722,12 +1729,14 @@ pub fn create_environment_stream_worker_dynamic(
                                                     batch_id: None,
                                                     sequence: None,
                                                 };
-                                                let _ = crate::integration::send_response_with_routing(
-                                                    &mut conn, &err_response, current_unified_stream,
-                                                    "gNode", "daemon", &cmd.source_site, &cmd.source_node,
-                                                    &site_id_owned, debug_mode
+                                                crate::integration::relay::reply::key_relay_verdict_with_receipt(
+                                                    &mut conn,
+                                                    cmd,
+                                                    &err_response,
+                                                    stream_site_id,
+                                                    current_unified_stream,
+                                                    "failed",
                                                 );
-                                                crate::integration::relay::reply::key_relay_verdict(&mut conn, cmd, &err_response, stream_site_id);
                                             }
                                         }
                                     }
@@ -2300,14 +2309,41 @@ pub fn acknowledge_messages(
 // Relay tracing helpers (Phase 5E)
 // =========================================================================
 
+/// Whether legacy `relayed: true` `t=r` stream acknowledgments are emitted on
+/// relay forward (retired by default under T-D; opt-in via
+/// `GNODE_LEGACY_RELAY_ACK=true`).
+pub(crate) fn legacy_relay_ack_enabled() -> bool {
+    std::env::var("GNODE_LEGACY_RELAY_ACK")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod health_twin_tests {
-    use super::health_twins;
+    use super::{health_twins, legacy_relay_ack_enabled};
 
     #[test]
     fn every_unified_stream_gets_its_own_sites_health_stream() {
         let u: Vec<String> = ["{nierto_com}:gnode:unified:production", "{geodineum_store}:gnode:unified:production:node-alpha",
                               "{gflow}:gnode:unified:production:node-beta"].iter().map(|s| s.to_string()).collect();
         assert_eq!(health_twins(&u), vec!["{nierto_com}:gnode:health", "{geodineum_store}:gnode:health", "{gflow}:gnode:health"]);
+    }
+
+    #[test]
+    fn legacy_relay_ack_defaults_false_and_honors_env_gate() {
+        let prev = std::env::var("GNODE_LEGACY_RELAY_ACK").ok();
+        std::env::remove_var("GNODE_LEGACY_RELAY_ACK");
+        assert!(!legacy_relay_ack_enabled(), "default must be false after T-D");
+        std::env::set_var("GNODE_LEGACY_RELAY_ACK", "false");
+        assert!(!legacy_relay_ack_enabled());
+        std::env::set_var("GNODE_LEGACY_RELAY_ACK", "true");
+        assert!(legacy_relay_ack_enabled());
+        match prev {
+            Some(v) => std::env::set_var("GNODE_LEGACY_RELAY_ACK", v),
+            None => std::env::remove_var("GNODE_LEGACY_RELAY_ACK"),
+        }
     }
 }

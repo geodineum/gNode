@@ -112,6 +112,69 @@ pub fn key_relay_verdict(
     }
 }
 
+/// Key a relay verdict (`Deny` / `NotFound` / `Error`) on `{origin}:res:{id}`
+/// AND emit a signed Hybrid PQ receipt (`st="refused"` or `"failed"`) to
+/// `{origin}:gnode:receipts:{env}`. Replaces the legacy `t=r` stream XADD.
+pub fn key_relay_verdict_with_receipt(
+    conn: &mut Connection,
+    cmd: &crate::integration::processor::resp3_protocol::OptimizedCommand,
+    response: &crate::daemon::Response,
+    fallback_site: &str,
+    stream_key: &str,
+    receipt_status: &str,
+) -> bool {
+    let command = cmd.to_command();
+    let Some(plan) = crate::integration::response_key::plan(&command, fallback_site, response) else {
+        return false;
+    };
+    let keyed = match plan.command().query::<Option<String>>(conn) {
+        Ok(_) => {
+            info!(
+                "Relay verdict keyed at {} (status={}, receipt_status={})",
+                plan.key, response.status, receipt_status
+            );
+            true
+        }
+        Err(e) => {
+            warn!("Failed to key relay verdict at {}: {e}", plan.key);
+            false
+        }
+    };
+
+    let key_site = if command.site_id.is_empty() {
+        fallback_site
+    } else {
+        &command.site_id
+    };
+    let now = crate::integration::receipt::now_ms();
+    let env = crate::integration::receipt::env_from_stream_key(stream_key)
+        .map(String::from)
+        .or_else(|| crate::integration::receipt::receipt_context().map(|c| c.environment.clone()));
+    if let (Some(env), Some(receipt)) = (
+        env,
+        crate::integration::receipt::signed_response_receipt(
+            &plan.request_id,
+            &command.command,
+            receipt_status,
+            response.error.clone(),
+            key_site,
+            &plan.key,
+            &plan.json,
+            now,
+        ),
+    ) {
+        match crate::integration::receipt::emit_receipt(conn, &receipt, &env, now) {
+            Ok(id) => crate::integration::receipt::log_first_emission(
+                &crate::integration::receipt::receipt_stream_key(key_site, &env),
+                &id,
+            ),
+            Err(e) => warn!("relay verdict receipt emit failed for {}: {}", plan.request_id, e),
+        }
+    }
+
+    keyed
+}
+
 pub fn carry_correlation_id(forwarded: &mut crate::integration::processor::resp3_protocol::OptimizedCommand) {
     if let Some(rid) = forwarded.request_id.clone().filter(|s| !s.is_empty()) {
         forwarded.id = rid;

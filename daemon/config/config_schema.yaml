@@ -175,12 +175,21 @@ entries:
 
   - key: GNODE_RECEIPT_ALG
     type: enum
-    values: ["hybrid-ed25519-mldsa65", "ml-dsa-65", "hmac-sha3-256", "ed25519"]
+    values: ["hybrid-ed25519-mldsa65", "ml-dsa-65", "hmac-sha3-256"]
     default: "hybrid-ed25519-mldsa65"
     mutable: false
     description: >-
       Signature algorithm used when generating a new node receipt signing key.
-      Existing key files declare their own <alg>:<hex> prefix and remain valid.
+      Standalone ed25519 is retired and refused; legacy ed25519:<hex> keyfiles
+      auto-upgrade in place to hybrid-ed25519-mldsa65 on load.
+
+  - key: GNODE_LEGACY_RELAY_ACK
+    type: bool
+    default: false
+    mutable: false
+    description: >-
+      When true, emits the legacy `relayed: true` t=r stream acknowledgment on
+      relay forward (disabled by default after T-D retirement).
 
   - key: GNODE_EXT_REQUIRE_PQ
     type: bool

@@ -12,7 +12,6 @@ use crate::integration::OptimizedCommand;
 use crate::integration::{
     IntegrationResult,
     command_handler::{CommandHandlerRegistry, unknown_command_error},
-    send_response_with_routing,
 };
 use crate::integration::processor::stream_reader::parse_field_array;
 
@@ -50,7 +49,7 @@ pub fn process_pending_commands(
     min_idle_time: u64,
     registry: &CommandHandlerRegistry,
     site_id: &str,
-    source_node: &str,
+    _source_node: &str,
     debug_mode: bool
 ) -> IntegrationResult<usize> {
     // Claim pending messages
@@ -100,24 +99,22 @@ pub fn process_pending_commands(
         // Convert result to response
         let response = result.to_response(&command.id);
         
-        // Send response
-        match send_response_with_routing(
+        // Write keyed polling response (`{site}:res:{id}`) + signed PQ receipt
+        // (legacy `t=r` stream XADD retired under T-D).
+        match crate::integration::response_key::deliver_local_response(
             conn,
+            &command,
             &response,
             stream_key,
             site_id,
-            source_node,
-            &optimized.source_site,
-            &optimized.source_node,
-            site_id,
-            debug_mode
+            debug_mode,
         ) {
             Ok(_) => {
                 processed_count += 1;
                 message_ids.push(msg_id.clone());
             },
             Err(e) => {
-                warn!("Failed to send response for pending command {}: {}", command.id, e);
+                warn!("Failed to deliver keyed response for pending command {}: {}", command.id, e);
                 // Still acknowledge the message to avoid processing it again
                 message_ids.push(msg_id.clone());
             }

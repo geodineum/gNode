@@ -469,6 +469,44 @@ enum Commands {
         #[clap(long)]
         pq_key: Option<PathBuf>,
     },
+
+    /// Generate a `hybrid-ed25519-mldsa65` receipt signing keyfile (`0600`) and
+    /// print its public key JSON to stdout (offline; no ValKey needed).
+    ReceiptKeygen {
+        /// Output path for the `0600` `hybrid-ed25519-mldsa65:<128-hex>` keyfile.
+        #[clap(long)]
+        out: PathBuf,
+    },
+
+    /// Print the public key JSON for an existing receipt signing keyfile
+    /// (auto-upgrades legacy `ed25519:` keyfiles to `hybrid-ed25519-mldsa65`; offline).
+    ReceiptPubkey {
+        /// Path to the receipt signing keyfile.
+        #[clap(long = "key-file")]
+        key_file: PathBuf,
+    },
+
+    /// Sign raw canonical receipt bytes read from stdin using a receipt signing
+    /// keyfile and print the signature JSON to stdout (offline; zero secrets in argv).
+    ReceiptSign {
+        /// Path to the receipt signing keyfile.
+        #[clap(long = "key-file")]
+        key_file: PathBuf,
+    },
+
+    /// Verify a PQ/Hybrid receipt signature over raw canonical bytes read from stdin
+    /// (offline; rejects standalone `ed25519` fail-closed).
+    ReceiptVerify {
+        /// Public key as `<alg>:<hex>` registry value or raw hex.
+        #[clap(long)]
+        pubkey: String,
+        /// Hex-encoded signature over the stdin canonical bytes.
+        #[clap(long)]
+        sig: String,
+        /// Signature algorithm (defaults to embedded `<alg>:` or `hybrid-ed25519-mldsa65`).
+        #[clap(long)]
+        alg: Option<String>,
+    },
 }
 
 // Main entry point
@@ -621,6 +659,134 @@ fn main() -> Result<()> {
             }
         }
         std::process::exit(0);
+    }
+    if let Some(Commands::ReceiptKeygen { out }) = &cli.command {
+        match gnode::integration::receipt::generate_hybrid_signer_file(out) {
+            Ok(signer) => {
+                let json = serde_json::json!({
+                    "alg": signer.alg_id(),
+                    "signer_id": signer.signer_id(),
+                    "public_hex": signer.public_hex(),
+                    "registry_value": signer.registry_value(),
+                });
+                println!("{}", json);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("receipt-keygen failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(Commands::ReceiptPubkey { key_file }) = &cli.command {
+        match gnode::integration::receipt::load_existing_signer(key_file) {
+            Ok(signer) => {
+                let json = serde_json::json!({
+                    "alg": signer.alg_id(),
+                    "signer_id": signer.signer_id(),
+                    "public_hex": signer.public_hex(),
+                    "registry_value": signer.registry_value(),
+                });
+                println!("{}", json);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("receipt-pubkey failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(Commands::ReceiptSign { key_file }) = &cli.command {
+        use std::io::Read;
+        let signer = match gnode::integration::receipt::load_existing_signer(key_file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("receipt-sign failed to load keyfile: {}", e);
+                std::process::exit(1);
+            }
+        };
+        let mut payload = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut payload) {
+            eprintln!("receipt-sign failed to read stdin: {}", e);
+            std::process::exit(1);
+        }
+        match signer.sign(&payload) {
+            Ok(sig) => {
+                let json = serde_json::json!({
+                    "alg": signer.alg_id(),
+                    "signer_id": signer.signer_id(),
+                    "sig": gnode::integration::receipt::hex(&sig),
+                });
+                println!("{}", json);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("receipt-sign failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Some(Commands::ReceiptVerify { pubkey, sig, alg }) = &cli.command {
+        use std::io::Read;
+        let (resolved_alg, pk_hex) = if let Some((embedded_alg, rest)) = pubkey.trim().split_once(':') {
+            if let Some(explicit) = alg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if explicit != embedded_alg {
+                    eprintln!(
+                        "receipt-verify failed: --alg '{}' mismatches pubkey prefix '{}'",
+                        explicit, embedded_alg
+                    );
+                    std::process::exit(1);
+                }
+            }
+            (embedded_alg, rest.trim())
+        } else {
+            let effective = alg
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(gnode::pq_crypto::ALG_HYBRID_ED25519_MLDSA65);
+            (effective, pubkey.trim())
+        };
+
+        if resolved_alg == gnode::pq_crypto::ALG_ED25519 {
+            eprintln!(
+                "receipt-verify failed: {}",
+                gnode::integration::receipt::ERR_STANDALONE_ED25519_RETIRED
+            );
+            std::process::exit(1);
+        }
+
+        let pk_bytes = match gnode::integration::receipt::unhex(pk_hex) {
+            Some(b) => b,
+            None => {
+                eprintln!("receipt-verify failed: invalid hex in --pubkey");
+                std::process::exit(1);
+            }
+        };
+        let sig_bytes = match gnode::integration::receipt::unhex(sig.trim()) {
+            Some(b) => b,
+            None => {
+                eprintln!("receipt-verify failed: invalid hex in --sig");
+                std::process::exit(1);
+            }
+        };
+
+        let mut payload = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut payload) {
+            eprintln!("receipt-verify failed to read stdin: {}", e);
+            std::process::exit(1);
+        }
+
+        match gnode::integration::receipt::verify_raw_signature(resolved_alg, &pk_bytes, &payload, &sig_bytes) {
+            Ok(()) => {
+                println!("OK");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("receipt-verify failed: {}", e);
+                std::process::exit(1);
+            }
+        }
     }
 
     // Load ecosystem config: disk-minimal bootstrap.env (3 keys, strict
@@ -817,8 +983,13 @@ fn main() -> Result<()> {
             // Handled early (before ecosystem_config::load()); never reached here.
             unreachable!("dump-schema is dispatched before the ValKey load");
         },
-        Some(Commands::PqKeygen { .. }) | Some(Commands::SignWorker { .. }) => {
-            unreachable!("pq-keygen/sign-worker are dispatched before the ValKey load");
+        Some(Commands::PqKeygen { .. })
+        | Some(Commands::SignWorker { .. })
+        | Some(Commands::ReceiptKeygen { .. })
+        | Some(Commands::ReceiptPubkey { .. })
+        | Some(Commands::ReceiptSign { .. })
+        | Some(Commands::ReceiptVerify { .. }) => {
+            unreachable!("offline crypto CLI subcommands are dispatched before the ValKey load");
         },
         None => {
             // Default command is to start the daemon

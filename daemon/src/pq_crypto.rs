@@ -558,7 +558,9 @@ pub fn pq_posture_summary() -> serde_json::Value {
         "signature_algorithms": [
             ALG_HYBRID_ED25519_MLDSA65,
             ALG_MLDSA65,
-            ALG_HMAC_SHA3_256,
+            ALG_HMAC_SHA3_256
+        ],
+        "retired_signature_algorithms": [
             ALG_ED25519
         ],
         "recommended_signature": ALG_HYBRID_ED25519_MLDSA65,
@@ -566,7 +568,7 @@ pub fn pq_posture_summary() -> serde_json::Value {
         "hash_algorithm": "sha3-256",
         "symmetric_mac_fallback": ALG_HMAC_SHA3_256,
         "standards": {
-            "signatures": "NIST FIPS 204 (ML-DSA-65 / Dilithium3) + Hybrid RFC 8032 Ed25519",
+            "signatures": "NIST FIPS 204 (ML-DSA-65 / Dilithium3) + Hybrid RFC 8032 Ed25519 (standalone Ed25519 retired)",
             "kem": "NIST FIPS 203 (ML-KEM-768 / Kyber768)",
             "symmetric_p_eq_np_fallback": "RFC 2104 HMAC-SHA3-256 (pre-shared symmetric key)"
         },

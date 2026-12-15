@@ -18,8 +18,7 @@ use redis::Connection;
 use log::{debug, warn};
 
 use crate::daemon::Command;
-use crate::integration::IntegrationResult;
-use crate::integration::send_response_with_routing;
+use crate::integration::{IntegrationResult, stream_processing_error};
 
 // Import and re-export shared types from the decomposed handlers module.
 // pub use ensures the existing public API (e.g., command_handler::CommandResult) is preserved.
@@ -308,10 +307,9 @@ pub fn unknown_command_error(command_name: &str) -> CommandResult {
     CommandResult::error(format!("Unknown command: {}", command_name))
 }
 
-/// Process a command using the unified stream approach
-///
-/// This function processes a command and sends the response
-/// to the unified stream.
+/// Process a command and deliver the response to its `{site}:res:{id}` polling
+/// key plus a signed PQ receipt on `{site}:gnode:receipts:{env}` (legacy `t=r`
+/// stream writes retired under T-D).
 pub fn process_command_unified_stream(
     conn: &mut Connection,
     command: &Command,
@@ -322,20 +320,24 @@ pub fn process_command_unified_stream(
     let mut named = command.clone();
     let result = match crate::integration::tenant_guard::apply(stream_key, &mut named) {
         Some(no) => no,
-        None => process_command_with_registry(&named, conn, crate::integration::tenant_guard::tenant_of_stream(stream_key).unwrap_or(site_id), debug_mode),
+        None => process_command_with_registry(
+            &named,
+            conn,
+            crate::integration::tenant_guard::tenant_of_stream(stream_key).unwrap_or(site_id),
+            debug_mode,
+        ),
     };
-    let response = result.to_response(&command.id);
+    let response = result.to_response(&named.id);
 
-    send_response_with_routing(
+    crate::integration::response_key::deliver_local_response(
         conn,
+        &named,
         &response,
         stream_key,
-        site_id,     // source_site
-        "daemon",    // source_node
-        &command.site_id,  // dest_site
-        &command.node_id,  // dest_node
-        site_id,     // site_id for namespacing
-        debug_mode
+        site_id,
+        debug_mode,
     )
+    .map(|opt| opt.unwrap_or_default())
+    .map_err(|e| stream_processing_error(format!("Failed to write keyed response: {}", e)))
 }
 

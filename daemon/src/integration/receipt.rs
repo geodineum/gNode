@@ -22,13 +22,22 @@
 //! `signed_response_receipt` builder, which refuses to produce an unsigned
 //! receipt: no context or a signing failure means no receipt, never an
 //! unverifiable one on a shared stream.
+//!
+//! Strict post-quantum policy: standalone `ed25519` receipts are retired and
+//! rejected fail-closed. Allowed schemes are `hybrid-ed25519-mldsa65` (default),
+//! `ml-dsa-65`, and `hmac-sha3-256`. Legacy `ed25519:<64-hex>` keyfiles on disk
+//! are automatically upgraded in place to `hybrid-ed25519-mldsa65:<128-hex>`
+//! (preserving the Ed25519 seed in bytes `[..32]`).
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use redis::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
+
+/// Canonical error returned whenever standalone `ed25519` is requested or presented.
+pub const ERR_STANDALONE_ED25519_RETIRED: &str =
+    "standalone ed25519 receipts are retired; hybrid-ed25519-mldsa65 or PQ required";
 
 /// How long receipts are retained. gFlow workflows carry deadlines "measured in
 /// weeks"; COMMS keeps its delivery status 30 days. 30 days covers both and is
@@ -133,6 +142,9 @@ impl Receipt {
     /// `alg` is part of `canonical_bytes()`, so the scheme cannot be silently
     /// downgraded by an attacker without invalidating the signature.
     pub fn sign(&mut self, signer: &NodeSigner) -> Result<(), String> {
+        if signer.alg_id() == crate::pq_crypto::ALG_ED25519 {
+            return Err(ERR_STANDALONE_ED25519_RETIRED.to_string());
+        }
         // alg must be set BEFORE canonical_bytes so it is covered by the sig.
         self.alg = signer.alg_id().to_string();
         let sig = signer.sign(&self.canonical_bytes())?;
@@ -141,22 +153,26 @@ impl Receipt {
         Ok(())
     }
 
-    /// Verify this receipt's signature against a producer's public key bytes.
-    /// Resolves the receipt's declared `alg` to a scheme; an unknown or empty
-    /// alg fails closed.
-    pub fn verify(&self, pubkey: &[u8]) -> bool {
-        if self.alg.is_empty() || self.sig.is_empty() {
-            return false;
+    /// Verify this receipt's signature against a producer's public key bytes,
+    /// returning an explicit reason on failure. Standalone `ed25519` receipts
+    /// are rejected fail-closed.
+    pub fn verify_strict(&self, pubkey: &[u8]) -> Result<(), String> {
+        if self.alg == crate::pq_crypto::ALG_ED25519 {
+            return Err(ERR_STANDALONE_ED25519_RETIRED.to_string());
         }
-        let scheme = match scheme_for(&self.alg) {
-            Some(s) => s,
-            None => return false,
-        };
-        let sig_bytes = match unhex(&self.sig) {
-            Some(b) => b,
-            None => return false,
-        };
-        scheme.verify(pubkey, &self.canonical_bytes(), &sig_bytes)
+        if self.alg.is_empty() || self.sig.is_empty() {
+            return Err("receipt is unsigned (missing alg or sig)".to_string());
+        }
+        let sig_bytes = unhex(&self.sig)
+            .ok_or_else(|| "receipt signature is not valid hex".to_string())?;
+        verify_raw_signature(&self.alg, pubkey, &self.canonical_bytes(), &sig_bytes)
+    }
+
+    /// Verify this receipt's signature against a producer's public key bytes.
+    /// Resolves the receipt's declared `alg` to a PQ/hybrid/symmetric scheme;
+    /// standalone `ed25519`, unknown, or empty `alg` fails closed.
+    pub fn verify(&self, pubkey: &[u8]) -> bool {
+        self.verify_strict(pubkey).is_ok()
     }
 
     /// The exact bytes a signature covers: every field EXCEPT `sig`/`signer`,
@@ -233,14 +249,12 @@ pub trait SignatureScheme: Send + Sync {
 /// Resolve an algorithm id to its scheme. The single place algorithms are
 /// registered — add a variant here to add a scheme.
 ///
-/// Supported schemes:
-/// - `hybrid-ed25519-mldsa65` (recommended default — BOTH Ed25519 + NIST FIPS 204 ML-DSA-65)
+/// Supported schemes (strict PQ / symmetric policy — standalone `ed25519` retired):
+/// - `hybrid-ed25519-mldsa65` (default — BOTH Ed25519 strict + NIST FIPS 204 ML-DSA-65)
 /// - `ml-dsa-65` (pure NIST FIPS 204 / CRYSTALS-Dilithium Level 3)
 /// - `hmac-sha3-256` (symmetric keyed MAC fallback — no public-key assumption)
-/// - `ed25519` (classical RFC 8032 — preserved for backward verification & legacy keys)
 pub fn scheme_for(alg_id: &str) -> Option<Box<dyn SignatureScheme>> {
     match alg_id {
-        "ed25519" => Some(Box::new(Ed25519Scheme)),
         "ml-dsa-65" => Some(Box::new(MlDsa65Scheme)),
         "hybrid-ed25519-mldsa65" => Some(Box::new(HybridEd25519MlDsa65Scheme)),
         "hmac-sha3-256" => Some(Box::new(HmacSha3_256Scheme)),
@@ -248,50 +262,53 @@ pub fn scheme_for(alg_id: &str) -> Option<Box<dyn SignatureScheme>> {
     }
 }
 
-/// The default scheme for newly generated node signers.
-/// Overridable via `GNODE_RECEIPT_ALG` (`hybrid-ed25519-mldsa65`, `ml-dsa-65`, `hmac-sha3-256`, `ed25519`).
-/// Existing key files on disk declare their own `<alg>:<hex>` prefix and load unchanged.
-pub fn default_scheme() -> Box<dyn SignatureScheme> {
-    if let Ok(alg) = std::env::var("GNODE_RECEIPT_ALG") {
-        if let Some(s) = scheme_for(alg.trim()) {
-            return s;
-        }
+/// Verify raw canonical bytes under `alg` against `pubkey` and `sig`, returning
+/// an explicit error on failure. Rejects standalone `ed25519` fail-closed.
+pub fn verify_raw_signature(
+    alg: &str,
+    pubkey: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+) -> Result<(), String> {
+    if alg == crate::pq_crypto::ALG_ED25519 {
+        return Err(ERR_STANDALONE_ED25519_RETIRED.to_string());
     }
-    Box::new(HybridEd25519MlDsa65Scheme)
+    if alg.is_empty() {
+        return Err("missing receipt algorithm".to_string());
+    }
+    let scheme = scheme_for(alg)
+        .ok_or_else(|| format!("unsupported receipt algorithm '{}'", alg))?;
+    if scheme.verify(pubkey, msg, sig) {
+        Ok(())
+    } else {
+        Err(format!("invalid {} signature", alg))
+    }
 }
 
-/// Ed25519 adapter.
-pub struct Ed25519Scheme;
-
-impl SignatureScheme for Ed25519Scheme {
-    fn alg_id(&self) -> &'static str { "ed25519" }
-
-    fn generate(&self) -> (Vec<u8>, Vec<u8>) {
-        use rand::RngCore;
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        let sk = SigningKey::from_bytes(&seed);
-        let pk = sk.verifying_key();
-        (seed.to_vec(), pk.to_bytes().to_vec())
-    }
-
-    fn public_from_private(&self, private_bytes: &[u8]) -> Result<Vec<u8>, String> {
-        let seed: [u8; 32] = private_bytes.try_into()
-            .map_err(|_| "ed25519 private key must be 32 bytes".to_string())?;
-        Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes().to_vec())
-    }
-
-    fn sign(&self, private_bytes: &[u8], msg: &[u8]) -> Result<Vec<u8>, String> {
-        let seed: [u8; 32] = private_bytes.try_into()
-            .map_err(|_| "ed25519 private key must be 32 bytes".to_string())?;
-        Ok(SigningKey::from_bytes(&seed).sign(msg).to_bytes().to_vec())
-    }
-
-    fn verify(&self, public_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-        let pk: [u8; 32] = match public_bytes.try_into() { Ok(b) => b, Err(_) => return false };
-        let vk = match VerifyingKey::from_bytes(&pk) { Ok(v) => v, Err(_) => return false };
-        let sig: [u8; 64] = match sig.try_into() { Ok(b) => b, Err(_) => return false };
-        vk.verify(msg, &Signature::from_bytes(&sig)).is_ok()
+/// Resolve the configured scheme for newly generated node signers.
+/// Overridable via `GNODE_RECEIPT_ALG` (`hybrid-ed25519-mldsa65` [default],
+/// `ml-dsa-65`, `hmac-sha3-256`). Explicitly refuses `ed25519` or unknown values.
+pub fn default_scheme() -> Result<Box<dyn SignatureScheme>, String> {
+    match std::env::var("GNODE_RECEIPT_ALG") {
+        Ok(raw) => {
+            let alg = raw.trim();
+            if alg.is_empty() {
+                return Ok(Box::new(HybridEd25519MlDsa65Scheme));
+            }
+            if alg == crate::pq_crypto::ALG_ED25519 {
+                return Err(format!(
+                    "GNODE_RECEIPT_ALG=ed25519 refused: {}",
+                    ERR_STANDALONE_ED25519_RETIRED
+                ));
+            }
+            scheme_for(alg).ok_or_else(|| {
+                format!(
+                    "unsupported GNODE_RECEIPT_ALG='{}'; allowed: hybrid-ed25519-mldsa65, ml-dsa-65, hmac-sha3-256",
+                    alg
+                )
+            })
+        }
+        Err(_) => Ok(Box::new(HybridEd25519MlDsa65Scheme)),
     }
 }
 
@@ -407,8 +424,23 @@ pub struct NodeSigner {
 }
 
 impl NodeSigner {
+    /// Construct a deterministic `hybrid-ed25519-mldsa65` signer from a 64-byte seed
+    /// (`ed25519_seed[32] || mldsa65_seed[32]`).
+    pub fn from_hybrid_seed(seed: [u8; 64]) -> Self {
+        let public_bytes = crate::pq_crypto::hybrid_public_from_seed(&seed);
+        Self {
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
+            private_bytes: seed.to_vec(),
+            public_bytes,
+        }
+    }
+
     pub fn alg_id(&self) -> &'static str { self.scheme.alg_id() }
     pub fn public_bytes(&self) -> &[u8] { &self.public_bytes }
+    pub fn public_hex(&self) -> String { hex(&self.public_bytes) }
+    pub fn registry_value(&self) -> String {
+        format!("{}:{}", self.alg_id(), self.public_hex())
+    }
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, String> {
         self.scheme.sign(&self.private_bytes, msg)
     }
@@ -421,39 +453,151 @@ impl NodeSigner {
     }
 }
 
-/// Load this node's signer from disk, generating and persisting a keypair on
-/// first use. The private key is written `0600`; only the node holds it.
-///
-/// File format: one line `<alg>:<private_hex>`. Algorithm-tagged so a key file
-/// declares its own scheme — a future re-key to a PQ scheme rewrites this file
-/// with a new alg, and old receipts still verify against their own `alg`.
-pub fn load_or_generate_signer(path: &Path) -> io::Result<NodeSigner> {
-    if let Ok(contents) = std::fs::read_to_string(path) {
-        let line = contents.trim();
-        if let Some((alg, hexkey)) = line.split_once(':') {
-            if let (Some(scheme), Some(priv_bytes)) = (scheme_for(alg), unhex(hexkey)) {
-                let public_bytes = scheme.public_from_private(&priv_bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                return Ok(NodeSigner { scheme, private_bytes: priv_bytes, public_bytes });
-            }
+/// Atomically write a receipt signing keyfile with mode `0600` (write temp file
+/// in the same directory, fsync, rename).
+pub fn write_keyfile_atomic(path: &Path, alg_id: &str, private_bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
         }
-        return Err(io::Error::new(io::ErrorKind::InvalidData,
-            format!("unrecognised or corrupt signing key at {}", path.display())));
     }
 
-    // Generate on first use.
-    let scheme = default_scheme();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("receipt_signing.key");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{}.tmp.{}.{}", base, std::process::id(), nanos));
+
+    let payload = format!("{}:{}\n", alg_id, hex(private_bytes));
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Load an existing receipt signing keyfile from disk. If the file contains a
+/// legacy `ed25519:<64-hex>` key, automatically upgrade it to
+/// `hybrid-ed25519-mldsa65:<128-hex>` (preserving the Ed25519 seed in `[..32]`)
+/// via an atomic `0600` rewrite and log an INFO upgrade line.
+pub fn load_existing_signer(path: &Path) -> io::Result<NodeSigner> {
+    let contents = std::fs::read_to_string(path)?;
+    let line = contents.trim();
+    if let Some((alg, hexkey)) = line.split_once(':') {
+        if alg == crate::pq_crypto::ALG_ED25519 {
+            let raw = unhex(hexkey).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt legacy ed25519 signing key hex at {}", path.display()),
+                )
+            })?;
+            let ed_seed: [u8; 32] = raw.try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("legacy ed25519 signing key at {} must be 32 bytes (64 hex)", path.display()),
+                )
+            })?;
+            let hybrid_seed =
+                crate::pq_crypto::hybrid_seed_from_ed25519(&ed_seed, b"gnode-receipt-mldsa65");
+            let signer = NodeSigner::from_hybrid_seed(hybrid_seed);
+            write_keyfile_atomic(path, signer.alg_id(), &hybrid_seed)?;
+            log::info!(
+                "Auto-upgraded legacy ed25519 receipt signing key at {} to {} (signer_id={})",
+                path.display(),
+                signer.alg_id(),
+                signer.signer_id()
+            );
+            return Ok(signer);
+        }
+
+        if let (Some(scheme), Some(priv_bytes)) = (scheme_for(alg), unhex(hexkey)) {
+            let public_bytes = scheme
+                .public_from_private(&priv_bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(NodeSigner {
+                scheme,
+                private_bytes: priv_bytes,
+                public_bytes,
+            });
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unrecognised or corrupt signing key at {}", path.display()),
+    ))
+}
+
+/// Generate a fresh `hybrid-ed25519-mldsa65` receipt signing key and atomically
+/// persist it `0600` to `path`. Used by `gnode-daemon receipt-keygen`.
+pub fn generate_hybrid_signer_file(path: &Path) -> io::Result<NodeSigner> {
+    let scheme: Box<dyn SignatureScheme> = Box::new(HybridEd25519MlDsa65Scheme);
     let (private_bytes, public_bytes) = scheme.generate();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    write_keyfile_atomic(path, scheme.alg_id(), &private_bytes)?;
+    Ok(NodeSigner {
+        scheme,
+        private_bytes,
+        public_bytes,
+    })
+}
+
+/// Load this node's signer from disk, generating and persisting a keypair on
+/// first use. The private key is written atomically `0600`; only the node holds it.
+///
+/// File format: one line `<alg>:<private_hex>`.
+/// - Refuses `GNODE_RECEIPT_ALG=ed25519` loudly with an error.
+/// - Auto-upgrades any legacy `ed25519:<64-hex>` keyfile on disk to
+///   `hybrid-ed25519-mldsa65:<128-hex>` (preserving the Ed25519 seed in `[..32]`).
+pub fn load_or_generate_signer(path: &Path) -> io::Result<NodeSigner> {
+    // Validate GNODE_RECEIPT_ALG upfront so misconfiguration (e.g. `ed25519`)
+    // fails loudly even if a keyfile already exists.
+    let scheme = default_scheme().map_err(|e| {
+        log::error!("{}", e);
+        io::Error::new(io::ErrorKind::InvalidInput, e)
+    })?;
+
+    match load_existing_signer(path) {
+        Ok(signer) => Ok(signer),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (private_bytes, public_bytes) = scheme.generate();
+            write_keyfile_atomic(path, scheme.alg_id(), &private_bytes)?;
+            Ok(NodeSigner {
+                scheme,
+                private_bytes,
+                public_bytes,
+            })
+        }
+        Err(e) => Err(e),
     }
-    std::fs::write(path, format!("{}:{}\n", scheme.alg_id(), hex(&private_bytes)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(NodeSigner { scheme, private_bytes, public_bytes })
 }
 
 /// Default path for this node's receipt signing key. The daemon's own
@@ -663,7 +807,11 @@ pub fn signed_response_receipt(
     now_ms: u64,
 ) -> Option<Receipt> {
     let ctx = receipt_context()?;
-    let status = if response_status == "ok" { "ok" } else { "failed" };
+    let status = match response_status {
+        "ok" => "ok",
+        "refused" => "refused",
+        _ => "failed",
+    };
     let mut receipt = Receipt::for_response(
         correlation_id,
         command,
@@ -703,6 +851,10 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize tests that read or mutate GNODE_RECEIPT_ALG.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_env_from_stream_key() {
@@ -750,84 +902,90 @@ mod tests {
     #[test]
     fn test_signature_is_pinned_for_cross_language_verifiers() {
         // Pinned against tests/receipt-vectors.json — the SHARED fixture, not a
-        // literal private to this file. Byte-identical copies live in
-        // Geodineum-COMMS and Geodineum-pro/CONTRACTS, and every producer
-        // asserts against its copy.
+        // literal private to this file. Byte-identical copies live in gNode and
+        // gNode-ClientRS (and downstream verifiers) so independent implementations
+        // never drift silently.
         //
-        // That matters because the ecosystem deliberately runs several
-        // INDEPENDENT implementations of this format (this daemon, COMMS, and
-        // SB-8.88's Python/C/TypeScript clients, none of which can share a Rust
-        // crate). Shared code is not available as a safety mechanism, so shared
-        // vectors are the safety mechanism. Ed25519 is deterministic (RFC 8032),
-        // so a fixed seed over fixed input has exactly one correct signature.
+        // Both RFC 8032 Ed25519 and NIST FIPS 204 ML-DSA-65 (hedged=false /
+        // sign_deterministic with empty context b"") are 100% deterministic:
+        // a fixed 64-byte seed (07*32 || 08*32) over fixed canonical bytes has
+        // exactly one bit-identical public key (3968 hex) and signature (6746 hex).
         let raw = include_str!("../../tests/receipt-vectors.json");
-        let grab = |key: &str| -> String {
-            let pat = format!("\"{}\"", key);
-            let i = raw.find(&pat).unwrap_or_else(|| panic!("missing key {}", key));
-            let rest = &raw[i + pat.len()..];
-            let c = rest.find(':').expect("no colon");
-            let after = &rest[c + 1..];
-            let q1 = after.find('"').expect("no opening quote");
-            let mut out = String::new();
-            let mut chars = after[q1 + 1..].chars();
-            while let Some(ch) = chars.next() {
-                match ch {
-                    '"' => break,
-                    '\\' => match chars.next() {
-                        Some('n') => out.push('\n'),
-                        Some(other) => out.push(other),
-                        None => break,
-                    },
-                    _ => out.push(ch),
-                }
-            }
-            out
-        };
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid receipt-vectors.json");
 
-        let seed = unhex(&grab("seed_hex")).expect("seed hex");
-        let scheme = Ed25519Scheme;
-        let pub_b = scheme.public_from_private(&seed).unwrap();
-        let signer = NodeSigner {
-            scheme: Box::new(Ed25519Scheme),
-            private_bytes: seed,
-            public_bytes: pub_b.clone(),
-        };
+        let hyb = &v["hybrid_ed25519_mldsa65"];
+        let seed_hex = hyb["signer_key"]["seed_hex"].as_str().expect("seed_hex");
+        let expected_pub_hex = hyb["signer_key"]["public_hex"].as_str().expect("public_hex");
+        let expected_signer_id = hyb["signer_key"]["signer_id"].as_str().expect("signer_id");
+        let expected_canonical = hyb["canonical_bytes_utf8"].as_str().expect("canonical_bytes_utf8");
+        let expected_sig_hex = hyb["signature_hex"].as_str().expect("signature_hex");
+
+        assert_eq!(seed_hex.len(), 128, "hybrid seed must be 64 bytes (128 hex)");
+        assert_eq!(expected_pub_hex.len(), 3968, "hybrid pubkey must be 1984 bytes (3968 hex)");
+        assert_eq!(expected_signer_id.len(), 16, "signer_id must be 8 bytes (16 hex)");
+        assert_eq!(expected_sig_hex.len(), 6746, "hybrid sig must be 3373 bytes (6746 hex)");
+
+        let seed_bytes: [u8; 64] = unhex(seed_hex)
+            .expect("valid seed hex")
+            .try_into()
+            .expect("64-byte hybrid seed");
+        let signer = NodeSigner::from_hybrid_seed(seed_bytes);
+
         let mut r = Receipt::for_response(
             "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
         );
         r.sign(&signer).unwrap();
 
-        assert_eq!(hex(&pub_b), grab("public_hex"), "public key derivation drifted");
-        assert_eq!(r.signer, grab("signer_id"), "signer fingerprint drifted");
+        assert_eq!(r.alg, "hybrid-ed25519-mldsa65");
+        assert_eq!(signer.public_hex(), expected_pub_hex, "hybrid public key derivation drifted");
+        assert_eq!(r.signer, expected_signer_id, "signer fingerprint drifted");
         assert_eq!(
             String::from_utf8(r.canonical_bytes()).unwrap(),
-            grab("canonical_bytes_utf8"),
-            "canonical bytes drifted from the shared vectors"
+            expected_canonical,
+            "canonical bytes drifted from shared vectors"
         );
-        assert_eq!(r.sig, grab("signature_hex"), "signature drifted from the shared vectors");
+        assert_eq!(r.sig, expected_sig_hex, "hybrid signature drifted from shared vectors");
+        assert!(r.verify(signer.public_bytes()), "golden hybrid receipt must verify");
+        assert!(r.verify_strict(signer.public_bytes()).is_ok());
+
+        // Flip 1 bit in Ed25519 half (first 64 bytes of signature) -> MUST fail
+        let mut sig_bytes = unhex(&r.sig).unwrap();
+        sig_bytes[0] ^= 0x01;
+        let mut bad_ed = r.clone();
+        bad_ed.sig = hex(&sig_bytes);
+        assert!(!bad_ed.verify(signer.public_bytes()), "Ed25519 bit-flip must fail verification");
+
+        // Flip 1 bit in ML-DSA-65 half (bytes 64..3373 of signature) -> MUST fail
+        let mut sig_bytes = unhex(&r.sig).unwrap();
+        sig_bytes[crate::pq_crypto::ED25519_SIG_LEN + 7] ^= 0x80;
+        let mut bad_pq = r.clone();
+        bad_pq.sig = hex(&sig_bytes);
+        assert!(!bad_pq.verify(signer.public_bytes()), "ML-DSA-65 bit-flip must fail verification");
+
+        // Standalone ed25519 test case in vectors MUST be rejected fail-closed
+        let rej = &v["rejected_standalone_ed25519"];
+        let rej_pk = unhex(rej["signer_key"]["public_hex"].as_str().unwrap()).unwrap();
+        let mut rej_r = Receipt::for_response(
+            "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
+        );
+        rej_r.alg = rej["alg"].as_str().unwrap().to_string();
+        rej_r.sig = rej["signature_hex"].as_str().unwrap().to_string();
+        rej_r.signer = rej["signer_key"]["signer_id"].as_str().unwrap().to_string();
+        assert!(!rej_r.verify(&rej_pk), "standalone ed25519 receipt must be rejected");
+        let err = rej_r.verify_strict(&rej_pk).unwrap_err();
+        assert_eq!(err, rej["expected_error"].as_str().unwrap());
     }
 
     #[test]
     fn test_canonical_bytes_are_pinned() {
-        // The signed byte string is a CROSS-LANGUAGE contract, not an internal
-        // detail: the daemon signs it in Rust, the sign-off script verifies it
-        // in Python, and polyglot clients will verify it in whatever they are
-        // written in. Nothing else in this file would notice a reordered field
-        // or a renamed key — every producer and verifier would simply agree on
-        // a new format and every receipt signed before the change would fail
-        // to verify, which reads as tampering rather than as a refactor.
-        //
-        // So the expected value is written out literally. If this test fails,
-        // the wire format changed: bump `v` and update every verifier, or put
-        // the field back.
         let mut r = Receipt::for_response(
             "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
         );
-        r.alg = "ed25519".to_string();
+        r.alg = "hybrid-ed25519-mldsa65".to_string();
         assert_eq!(
             String::from_utf8(r.canonical_bytes()).unwrap(),
             "v=1\n\
-             alg=ed25519\n\
+             alg=hybrid-ed25519-mldsa65\n\
              cid=req-1\n\
              cmd=cmd\n\
              st=ok\n\
@@ -842,9 +1000,6 @@ mod tests {
         );
 
         // Absent optionals sign as the EMPTY STRING, not as an omitted line.
-        // A verifier that skips the line instead produces different bytes and
-        // rejects every receipt that has no error and no lineage — i.e. all of
-        // the healthy ones.
         r.error = Some("boom".to_string());
         r.parent_id = Some("p1".to_string());
         r.flow_id = Some("f1".to_string());
@@ -875,16 +1030,15 @@ mod tests {
         let before = r.canonical_bytes();
         r.sig = "deadbeef".to_string();
         r.signer = "key1".to_string();
-        // Setting sig/signer must not change what was signed (they are excluded).
         assert_eq!(before, r.canonical_bytes());
     }
 
     #[test]
     fn test_sign_then_verify_roundtrip() {
-        let scheme = Ed25519Scheme;
+        let scheme = HybridEd25519MlDsa65Scheme;
         let (priv_b, pub_b) = scheme.generate();
         let signer = NodeSigner {
-            scheme: Box::new(Ed25519Scheme),
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
             private_bytes: priv_b,
             public_bytes: pub_b.clone(),
         };
@@ -893,18 +1047,20 @@ mod tests {
             1_700_000_000_000, "{nierto_com}:res:req-1", "{\"r\":1}",
         );
         r.sign(&signer).unwrap();
-        assert_eq!(r.alg, "ed25519");
+        assert_eq!(r.alg, "hybrid-ed25519-mldsa65");
         assert!(!r.sig.is_empty() && !r.signer.is_empty());
-        assert!(r.verify(&pub_b), "valid signature must verify");
+        assert!(r.verify(&pub_b), "valid hybrid signature must verify");
     }
 
     #[test]
     fn test_verify_fails_on_tamper_and_wrong_key() {
-        let scheme = Ed25519Scheme;
+        let scheme = HybridEd25519MlDsa65Scheme;
         let (priv_b, pub_b) = scheme.generate();
         let (_, other_pub) = scheme.generate();
         let signer = NodeSigner {
-            scheme: Box::new(Ed25519Scheme), private_bytes: priv_b, public_bytes: pub_b.clone(),
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
+            private_bytes: priv_b,
+            public_bytes: pub_b.clone(),
         };
         let mut r = Receipt::for_response(
             "req-1", "cmd", "ok", None, "s", "n", 1, "ref", "body",
@@ -921,6 +1077,86 @@ mod tests {
         let mut downgraded = r.clone();
         downgraded.alg = "bogus".to_string();
         assert!(!downgraded.verify(&pub_b), "unknown alg fails closed");
+        // downgrade to standalone ed25519
+        let mut ed_downgraded = r.clone();
+        ed_downgraded.alg = "ed25519".to_string();
+        assert_eq!(
+            ed_downgraded.verify_strict(&pub_b).unwrap_err(),
+            ERR_STANDALONE_ED25519_RETIRED
+        );
+    }
+
+    #[test]
+    fn test_standalone_ed25519_rejected_fail_closed() {
+        assert!(scheme_for("ed25519").is_none());
+        let err = verify_raw_signature("ed25519", &[0u8; 32], b"msg", &[0u8; 64]).unwrap_err();
+        assert_eq!(err, ERR_STANDALONE_ED25519_RETIRED);
+    }
+
+    #[test]
+    fn test_gnode_receipt_alg_ed25519_refused_loudly() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("GNODE_RECEIPT_ALG").ok();
+        std::env::set_var("GNODE_RECEIPT_ALG", "ed25519");
+        let err = default_scheme().err().expect("ed25519 must be refused");
+        assert!(err.contains("ed25519"), "unexpected error: {}", err);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt_signing.key");
+        let load_err = load_or_generate_signer(&path).err().expect("load_or_generate_signer must refuse ed25519");
+        assert_eq!(load_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!path.exists(), "must not create a keyfile when GNODE_RECEIPT_ALG=ed25519");
+
+        match prev {
+            Some(v) => std::env::set_var("GNODE_RECEIPT_ALG", v),
+            None => std::env::remove_var("GNODE_RECEIPT_ALG"),
+        }
+    }
+
+    #[test]
+    fn test_legacy_ed25519_keyfile_auto_upgrades_to_hybrid() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("GNODE_RECEIPT_ALG").ok();
+        std::env::remove_var("GNODE_RECEIPT_ALG");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipt_signing.key");
+        let ed_seed = [0x07u8; 32];
+        std::fs::write(&path, format!("ed25519:{}\n", hex(&ed_seed))).unwrap();
+
+        let upgraded = load_or_generate_signer(&path).expect("auto-upgrade must succeed");
+        assert_eq!(upgraded.alg_id(), "hybrid-ed25519-mldsa65");
+
+        let expected_seed =
+            crate::pq_crypto::hybrid_seed_from_ed25519(&ed_seed, b"gnode-receipt-mldsa65");
+        let expected_signer = NodeSigner::from_hybrid_seed(expected_seed);
+        assert_eq!(upgraded.public_bytes(), expected_signer.public_bytes());
+        assert_eq!(upgraded.signer_id(), expected_signer.signer_id());
+
+        // Check keyfile was atomically rewritten on disk as 0600 hybrid-ed25519-mldsa65:<128-hex>
+        let disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            disk.trim(),
+            format!("hybrid-ed25519-mldsa65:{}", hex(&expected_seed))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "upgraded keyfile must be 0600");
+        }
+
+        // Reloading returns identical signer and signs/verifies cleanly
+        let reloaded = load_or_generate_signer(&path).unwrap();
+        assert_eq!(reloaded.signer_id(), upgraded.signer_id());
+        let mut r = Receipt::for_response("req", "cmd", "ok", None, "s", "n", 1, "ref", "b");
+        r.sign(&upgraded).unwrap();
+        assert_eq!(r.alg, "hybrid-ed25519-mldsa65");
+        assert!(r.verify(reloaded.public_bytes()));
+
+        if let Some(v) = prev {
+            std::env::set_var("GNODE_RECEIPT_ALG", v);
+        }
     }
 
     #[test]
@@ -940,14 +1176,16 @@ mod tests {
 
     #[test]
     fn test_signer_id_is_pubkey_fingerprint() {
-        let (priv_b, pub_b) = Ed25519Scheme.generate();
+        let (priv_b, pub_b) = HybridEd25519MlDsa65Scheme.generate();
         let s = NodeSigner {
-            scheme: Box::new(Ed25519Scheme), private_bytes: priv_b, public_bytes: pub_b.clone(),
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
+            private_bytes: priv_b,
+            public_bytes: pub_b.clone(),
         };
         // 8 bytes → 16 hex chars, and stable for the same key.
         assert_eq!(s.signer_id().len(), 16);
         let s2 = NodeSigner {
-            scheme: Box::new(Ed25519Scheme),
+            scheme: Box::new(HybridEd25519MlDsa65Scheme),
             private_bytes: s.private_bytes.clone(),
             public_bytes: pub_b,
         };
@@ -956,17 +1194,24 @@ mod tests {
 
     #[test]
     fn test_load_or_generate_roundtrips_from_disk() {
-        // generate → reload → same key → a receipt signed by one verifies with
-        // the other's pubkey.
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev = std::env::var("GNODE_RECEIPT_ALG").ok();
+        std::env::remove_var("GNODE_RECEIPT_ALG");
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("receipt_signing.key");
         let s1 = load_or_generate_signer(&path).unwrap();
+        assert_eq!(s1.alg_id(), "hybrid-ed25519-mldsa65");
         let s2 = load_or_generate_signer(&path).unwrap(); // loads, does not regenerate
         assert_eq!(s1.signer_id(), s2.signer_id());
         assert_eq!(s1.public_bytes(), s2.public_bytes());
         let mut r = Receipt::for_response("req", "cmd", "ok", None, "s", "n", 1, "ref", "b");
         r.sign(&s1).unwrap();
         assert!(r.verify(s2.public_bytes()));
+
+        if let Some(v) = prev {
+            std::env::set_var("GNODE_RECEIPT_ALG", v);
+        }
     }
 
     #[test]

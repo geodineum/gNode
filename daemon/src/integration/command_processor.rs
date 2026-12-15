@@ -11,7 +11,7 @@
 // 4. Eliminates redundant code paths across the codebase
 // 5. Ensures consistent behavior regardless of the source of commands
 
-use log::{debug, error, warn, info};
+use log::{debug, warn, info};
 use redis::{Connection, Commands};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,7 +19,6 @@ use regex::Regex;
 use crate::integration::CommandHandlerRegistry;
 use crate::daemon::LogLevel;
 use crate::integration::OptimizedCommand;
-use crate::utils::current_timestamp_ms;
 use crate::integration::command_handler::unknown_command_error;
 use crate::daemon::Response;
 use crate::integration::error_handlings::log_error;
@@ -916,7 +915,7 @@ pub fn process_command_batch(
     commands: &[(String, OptimizedCommand)],
     registry: &CommandHandlerRegistry,
     site_id: &str,
-    source_node: &str,
+    _source_node: &str,
     debug_mode: bool,
     debug_level: LogLevel
 ) -> IntegrationResult<usize> {
@@ -939,31 +938,11 @@ pub fn process_command_batch(
     let mut message_ids = Vec::new();
     let mut batch_commands = Vec::new();
     let mut regular_commands = Vec::new();
-    let mut optimized_responses = Vec::new();
-    let mut batch_id = String::new();
     
     // Step 1: Categorize commands into batch and regular
     for (msg_id, optimized) in commands {
         // Add all message IDs for acknowledgment regardless of type
         message_ids.push(msg_id.clone());
-
-        // Extract batch_id from the FIRST command that carries one —
-        // batches arrive here already EXPANDED into individual commands
-        // (the "bc" envelope never reaches this loop), so `bi` rides on
-        // the sub-commands. The old extraction lived only inside the
-        // dead `== "bc"` branch below, leaving batch_id empty for every
-        // real batch: the batch response went out with `bi=""` and id
-        // `br--<ts>` (empty middle segment).
-        if batch_id.is_empty() {
-            if let Some(bi) = optimized.batch_id.as_deref() {
-                if !bi.is_empty() {
-                    batch_id = bi.to_string();
-                    if debug_level >= LogLevel::Info {
-                        info!("Found batch command with batch_id: {}", batch_id);
-                    }
-                }
-            }
-        }
 
         if optimized.message_type == "bc" {
             // Add to batch commands for separate processing
@@ -978,14 +957,6 @@ pub fn process_command_batch(
     if !batch_commands.is_empty() {
         if debug_level >= LogLevel::Info {
             info!("Processing {} batch command(s)", batch_commands.len());
-        }
-        
-        // If we didn't extract a batch_id yet, generate one
-        if batch_id.is_empty() {
-            batch_id = format!("batch-{}", current_timestamp_ms());
-            if debug_level >= LogLevel::Info {
-                info!("Generated batch_id: {}", batch_id);
-            }
         }
         
         // Process each batch command and its contained messages
@@ -1030,24 +1001,16 @@ pub fn process_command_batch(
                         }
                     };
                     
-                    // Convert result to response
+                    // Convert result to response and write keyed reply + signed PQ receipt
                     let response = result.to_response(&sub_command.id);
-                    
-                    // Create optimized response
-                    let mut optimized_response = response.to_optimized(
+                    let _ = crate::integration::response_key::deliver_local_response(
+                        conn,
+                        &sub_command,
+                        &response,
+                        stream_key,
                         site_id,
-                        source_node,
-                        &batch_cmd.source_site,
-                        &batch_cmd.source_node
+                        debug_mode,
                     );
-                    
-                    // Add sequence and batch_id to the response
-                    optimized_response.sequence = batch_msg.sequence;
-                    optimized_response.batch_id = Some(batch_id.clone());
-                    optimized_response.command = sub_command.command.clone();
-                    
-                    // Add to responses collection
-                    optimized_responses.push(optimized_response);
                     processed_count += 1;
                 }
             } else {
@@ -1065,11 +1028,6 @@ pub fn process_command_batch(
                                 let _cmd_type = &msg_parts[0];
                                 let cmd_name = &msg_parts[1];
                                 let cmd_params = &msg_parts[2];
-                                let sequence = if msg_parts.len() >= 4 {
-                                    msg_parts[3].parse::<u32>().unwrap_or(idx as u32)
-                                } else {
-                                    idx as u32
-                                };
                                 
                                 if debug_level >= LogLevel::Info {
                                     info!("Processing batch sub-command {}/{} from raw array: {}", 
@@ -1110,24 +1068,16 @@ pub fn process_command_batch(
                                     }
                                 };
                                 
-                                // Convert result to response
+                                // Convert result to response and write keyed reply + signed PQ receipt
                                 let response = result.to_response(&sub_command.id);
-                                
-                                // Create optimized response
-                                let mut optimized_response = response.to_optimized(
+                                let _ = crate::integration::response_key::deliver_local_response(
+                                    conn,
+                                    &sub_command,
+                                    &response,
+                                    stream_key,
                                     site_id,
-                                    source_node,
-                                    &batch_cmd.source_site,
-                                    &batch_cmd.source_node
+                                    debug_mode,
                                 );
-                                
-                                // Add sequence and batch_id to the response
-                                optimized_response.sequence = Some(sequence);
-                                optimized_response.batch_id = Some(batch_id.clone());
-                                optimized_response.command = sub_command.command.clone();
-                                
-                                // Add to responses collection
-                                optimized_responses.push(optimized_response);
                                 processed_count += 1;
                             }
                         }
@@ -1268,430 +1218,23 @@ pub fn process_command_batch(
             // Convert result to response
             let response = result.to_response(&command.id);
 
-            // Where the reply goes, what it contains and how long it lives are
-            // decided in integration::response_key, which the Concurrent lane also
-            // calls. This block once carried its own copy of that rule and the
-            // copy was missing the command.id fallback, so an Ordered-lane
-            // command with a top-level id and no _request_id wrote its reply
-            // nowhere and hung the caller's poll to timeout.
-            if let Some(plan) = crate::integration::response_key::plan(&command, site_id, &response) {
-                let _ = plan.command().query::<Option<String>>(conn);
-                let request_id = plan.request_id;
-                let response_key = plan.key;
-                let response_json = plan.json;
-                let key_site = if command.site_id.is_empty() { site_id } else { &command.site_id };
+            // Write keyed polling reply `{site}:res:{request_id}` + signed PQ
+            // receipt on `{site}:gnode:receipts:{env}`. Legacy `t=r`/`t=br`
+            // stream writes (old Step 4) have been retired under T-D.
+            if let Ok(Some(ref response_key)) = crate::integration::response_key::deliver_local_response(
+                conn,
+                &command,
+                &response,
+                stream_key,
+                site_id,
+                debug_mode,
+            ) {
                 if debug_level >= LogLevel::Info {
                     info!("Wrote response to polling key: {}", response_key);
                 }
-
-                // Durable channel: a signed receipt beside the ephemeral reply.
-                // The receipt is now VERIFIED live on both nodes, so the local
-                // t=r/br stream writes it replaced have been removed in step 4
-                // (contract §6, emit-then-remove — the remove half). What remains
-                // below is the RELAY write, which has a live reader in gFlow.
-                let now = crate::integration::receipt::now_ms();
-                let env = crate::integration::receipt::env_from_stream_key(stream_key)
-                    .map(String::from)
-                    .or_else(|| crate::integration::receipt::receipt_context()
-                        .map(|c| c.environment.clone()));
-                if let (Some(env), Some(receipt)) = (env, crate::integration::receipt::signed_response_receipt(
-                    &request_id,
-                    &command.command,
-                    &response.status,
-                    response.error.clone(),
-                    key_site,
-                    &response_key,
-                    &response_json,
-                    now,
-                )) {
-                    match crate::integration::receipt::emit_receipt(conn, &receipt, &env, now) {
-                        Ok(id) => crate::integration::receipt::log_first_emission(
-                            &crate::integration::receipt::receipt_stream_key(key_site, &env), &id),
-                        Err(e) => warn!("receipt emit failed for {}: {}", request_id, e),
-                    }
-                }
             }
 
-            // Create optimized response
-            let optimized_response = response.to_optimized(
-                site_id,
-                source_node,
-                &command_obj.source_site,
-                &command_obj.source_node
-            );
-
-            // Add to responses collection
-            optimized_responses.push(optimized_response);
             processed_count += 1;
-        }
-    }
-
-    // Step 4: legacy stream responses — RELAY ONLY.
-    //
-    // For a LOCAL response this block was a duplicate. Step 3 above already
-    // wrote the keyed reply `{site}:res:{request_id}` — what every audited
-    // caller actually polls — and, beside it, the signed receipt. The `t=r`/`br`
-    // XADDs here had no reader: the gnode-client response consumer group is
-    // retired and the cross-component audit found no other consumer.
-    //
-    // They were kept deliberately, emit-then-remove per the receipt contract §6:
-    // prove the receipt flows, THEN drop what it replaces. That proof is now in
-    // — the receipt layer verified on node-alpha AND node-beta, 208 receipts examined per
-    // node, zero unsigned, zero invalid — so the local half goes here.
-    //
-    // The RELAY half stays. When a command carries `_rr`, the XADD to
-    // `relay_reply_to` is not a duplicate, it IS the delivery, and gFlow reads it
-    // today. Removing that is T-F's job, and doing it here would break gFlow.
-    //
-    // Relay response routing: if the command was relayed (has _rr field),
-    // send the response to the relay_reply_to stream instead of the local stream.
-    // This is the "belt" in the belt-and-suspenders relay response routing.
-    let response_stream = commands.first()
-        .and_then(|(_, cmd)| cmd.relay_reply_to.as_deref())
-        .unwrap_or(stream_key);
-    let is_relay_response = response_stream != stream_key;
-
-    if !optimized_responses.is_empty() && is_relay_response {
-        // Determine if we need to use batch response format
-        let force_batch_response = !batch_commands.is_empty() || optimized_responses.len() > 1;
-        
-        if force_batch_response {
-            // Last-resort fallback: never emit a batch response with an
-            // empty batch_id (the upstream generate-one lives in the
-            // dead bc branch and never runs for expanded batches).
-            if batch_id.is_empty() {
-                batch_id = format!("batch-{}", current_timestamp_ms());
-                if debug_level >= LogLevel::Info {
-                    info!("Generated batch_id: {}", batch_id);
-                }
-            }
-
-            // Ensure all responses have the batch_id and command set
-            for resp in &mut optimized_responses {
-                // Set batch_id if not already set
-                if resp.batch_id.is_none() {
-                    resp.batch_id = Some(batch_id.clone());
-                }
-                
-                // Ensure command is not empty for proper response association
-                if resp.command.is_empty() && resp.request_id.is_some() {
-                    // Try to extract command from request ID if possible
-                    if let Some(ref req_id) = resp.request_id {
-                        if let Some(cmd_name) = req_id.split('-').nth(1) {
-                            resp.command = cmd_name.to_string();
-                        }
-                    }
-                }
-            }
-            
-            if debug_level >= LogLevel::Info {
-                info!("Creating batch response with {} individual responses, batch_id: {}", 
-                      optimized_responses.len(), batch_id);
-            }
-            
-            // Create the batch response using create_batch_response function
-            let batch_response = OptimizedCommand::create_batch_response(
-                &optimized_responses,
-                &batch_id
-            );
-            
-            // Log the message type of the batch response for debugging
-            if debug_level >= LogLevel::Info {
-                info!("Batch response created with message_type: {}", batch_response.message_type);
-            }
-            
-            // Convert batch response to fields and send to stream
-            let mut fields = batch_response.to_resp3_fields();
-            
-            // Add validation for message format
-            if debug_level >= LogLevel::Debug {
-                if let Some(messages) = fields.get("m") {
-                    if let Ok(parsed) = serde_json::from_str::<Vec<Vec<String>>>(messages) {
-                        for (i, msg) in parsed.iter().enumerate() {
-                            if (msg.len() != 4 || msg[0] != "r")
-                                && debug_level >= LogLevel::Warning {
-                                    warn!("Invalid message format at index {}: {:?}", i, msg);
-                                }
-                        }
-                    } else if debug_level >= LogLevel::Warning {
-                        warn!("Failed to parse messages array for validation");
-                    }
-                }
-            }
-
-            // Set required fields for proper consumer group routing
-            fields.insert("_gh".to_string(), "gnode-client".to_string());
-            
-            // Extract origin info from the first command for routing
-            if let Some((_, first_cmd)) = commands.first() {
-                // Set destination from the source of the original command
-                if !first_cmd.source_site.is_empty() {
-                    fields.insert("ds".to_string(), first_cmd.source_site.clone());
-                } else {
-                    fields.insert("ds".to_string(), "client".to_string());
-                }
-                
-                if !first_cmd.source_node.is_empty() {
-                    fields.insert("dn".to_string(), first_cmd.source_node.clone());
-                } else {
-                    fields.insert("dn".to_string(), "*".to_string());
-                }
-            } else {
-                // Fallback defaults
-                fields.insert("ds".to_string(), "client".to_string());
-                fields.insert("dn".to_string(), "*".to_string());
-            }
-            
-            // Set the source as gNode daemon
-            fields.insert("ss".to_string(), "gNode".to_string());
-            fields.insert("sn".to_string(), "daemon".to_string());
-            
-            // Add critical metadata for consumer group routing
-            fields.insert("_cr".to_string(), "1".to_string());
-            
-            // Ensure message type is 'br'
-            if crate::utils::get_field_opt(&fields, crate::utils::field_names::TYPE).as_deref() != Some("br") {
-                fields.insert("t".to_string(), "br".to_string());
-                if debug_level >= LogLevel::Info {
-                    info!("Ensured 'type' field is set to 'br'");
-                }
-            }
-            
-            // Ensure batch_id is set
-            if !fields.contains_key("bi") {
-                fields.insert("bi".to_string(), batch_id.clone());
-                if debug_level >= LogLevel::Info {
-                    info!("Ensured 'batch_id' field is set");
-                }
-            }
-            
-            // Add metadata for tracking/debugging
-            let timestamp = current_timestamp_ms().to_string();
-            fields.insert("btm".to_string(), timestamp);
-            fields.insert("tc".to_string(), optimized_responses.len().to_string());
-            
-            // Print all fields being sent in the batch response
-            if debug_level >= LogLevel::Info {
-                info!("Prepared batch response with fields count: {}", fields.len());
-                
-                if debug_level >= LogLevel::Debug {
-                    debug!("Batch response fields:");
-                    for (key, value) in &fields {
-                        if key == "m" && value.len() > 100 {
-                            debug!("  {} = {} (truncated from {} chars)", key, &value[0..100], value.len());
-                        } else {
-                            debug!("  {} = {}", key, value);
-                        }
-                    }
-                }
-            }
-            
-            if debug_level >= LogLevel::Info {
-                if is_relay_response {
-                    info!("Sending batch response to relay source stream: {}", response_stream);
-                } else {
-                    info!("Sending batch response to stream: {}", response_stream);
-                }
-            }
-
-            // No client/response consumer group ensure: batch responses are read
-            // by keyed rendezvous ({ss}:res:{id}), not from a group. The batch
-            // response is XADDed below AND written to the response key by the
-            // response writer; gnode-client had no reader and is retired.
-
-            // Convert fields to field pairs
-            let mut field_pairs = Vec::new();
-            for (key, value) in &fields {
-                field_pairs.push((key.clone(), value.clone()));
-            }
-
-            // Pre-XADD validate against unified_command contract.
-            // Fail-loud: log + return Err, skip the xadd.
-            if let Err(msg) = validate_pre_xadd(&field_pairs, "batch_response") {
-                error!("{}", msg);
-                return Err(stream_processing_error(msg));
-            }
-
-            // Implement retry mechanism with progressive backoff
-            const MAX_RETRIES: usize = 3;
-            let mut retry_count = 0;
-            let mut success = false;
-            let mut _batch_response_id = String::new();
-
-            while retry_count < MAX_RETRIES && !success {
-                if retry_count > 0 {
-                    let backoff_ms = 50 * (1 << retry_count);
-                    if debug_level >= LogLevel::Warning {
-                        warn!("Retrying batch response send (attempt {}/{}, backoff {} ms)", 
-                             retry_count + 1, MAX_RETRIES, backoff_ms);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                }
-                
-                // Attempt to add batch response to stream
-                match conn.xadd::<_, _, _, _, String>(response_stream, "*", &field_pairs) {
-                    Ok(msg_id) => {
-                        if debug_level >= LogLevel::Info {
-                            info!("Batch response added to stream with ID: {}", msg_id);
-                        }
-                        _batch_response_id = msg_id;
-                        
-                        // Verify the message exists in the stream (simplified)
-                        let mut cmd: redis::Cmd = redis::cmd("XINFO");
-                        cmd.arg("STREAM").arg(stream_key);
-                        
-                        match cmd.query::<redis::Value>(conn) {
-                            Ok(_) => {
-                                // If we can get stream info, assume the message was added successfully
-                                if debug_level >= LogLevel::Info {
-                                    info!("Skipping batch response verification - batch response assumed valid");
-                                }
-                                success = true;
-                                break;
-                            },
-                            Err(e) => {
-                                if debug_level >= LogLevel::Warning {
-                                    warn!("Error checking stream info: {}", e);
-                                }
-                                // Continue with retry logic
-                                retry_count += 1;
-                            }
-                        }
-                        
-                        if !success {
-                            retry_count += 1;
-                        }
-                    },
-                    Err(e) => {
-                        if debug_level >= LogLevel::Warning {
-                            warn!("Failed to send batch response: {}", e);
-                        }
-                        retry_count += 1;
-                    }
-                }
-            }
-            
-            // If batch response failed, fall back to individual responses
-            if !success {
-                if debug_level >= LogLevel::Warning {
-                    warn!("Batch response sending failed after {} attempts, falling back to individual responses", MAX_RETRIES);
-                }
-                
-                // Send individual responses instead
-                for (idx, response) in optimized_responses.iter().enumerate() {
-                    if debug_level >= LogLevel::Info {
-                        info!("Sending individual response {}/{}", idx + 1, optimized_responses.len());
-                    }
-                    
-                    let mut response_fields = response.to_resp3_fields();
-                    
-                    // Ensure key fields are set properly
-                    response_fields.insert("t".to_string(), "r".to_string());  // Regular response type
-                    
-                    // Set routing information
-                    if let Some((_, first_cmd)) = commands.first() {
-                        // Set destination from the source of the original command
-                        response_fields.insert("ds".to_string(), first_cmd.source_site.clone());
-                        response_fields.insert("dn".to_string(), first_cmd.source_node.clone());
-                    }
-                    
-                    // Set source as gNode daemon
-                    response_fields.insert("ss".to_string(), "gNode".to_string());
-                    response_fields.insert("sn".to_string(), "daemon".to_string());
-                    
-                    // Convert to field pairs
-                    let mut response_pairs = Vec::new();
-                    for (key, value) in response_fields {
-                        response_pairs.push((key, value));
-                    }
-
-                    // Pre-XADD validate (Commit 0.5.d). Fallback path after
-                    // batch failure; skip this specific response on contract
-                    // violation and continue to the next one.
-                    if let Err(msg) = validate_pre_xadd(&response_pairs, "fallback_individual_response") {
-                        error!("{}", msg);
-                        continue;
-                    }
-
-                    // Send with retries
-                    let mut resp_retry = 0;
-                    while resp_retry < 2 {
-                        match conn.xadd::<_, _, _, _, String>(response_stream, "*", &response_pairs) {
-                            Ok(msg_id) => {
-                                if debug_level >= LogLevel::Info {
-                                    info!("Individual response sent with ID: {}", msg_id);
-                                }
-                                break;
-                            },
-                            Err(e) => {
-                                if debug_level >= LogLevel::Warning {
-                                    warn!("Failed to send individual response: {}", e);
-                                }
-                                resp_retry += 1;
-                                std::thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // For non-batch commands with single response, send individual response
-            if debug_level >= LogLevel::Info {
-                info!("Sending {} individual response(s)", optimized_responses.len());
-            }
-            
-            for (idx, response) in optimized_responses.iter().enumerate() {
-                let mut individual_fields = response.to_resp3_fields();
-                
-                // Set source/destination explicitly
-                individual_fields.insert("ss".to_string(), "gNode".to_string()); // Source: gNode
-                individual_fields.insert("sn".to_string(), "daemon".to_string()); // Source: daemon
-                
-                if let Some((_, cmd)) = commands.first() {
-                    individual_fields.insert("ds".to_string(), cmd.source_site.clone()); // Dest: client site
-                    individual_fields.insert("dn".to_string(), cmd.source_node.clone()); // Dest: client node
-                } else {
-                    individual_fields.insert("ds".to_string(), "client".to_string());
-                    individual_fields.insert("dn".to_string(), "*".to_string());
-                }
-                
-                let mut individual_pairs = Vec::new();
-                for (key, value) in individual_fields {
-                    individual_pairs.push((key, value));
-                }
-
-                // Pre-XADD validate (Commit 0.5.d). Non-batch single-response
-                // path; skip and move to next response on contract violation.
-                if let Err(msg) = validate_pre_xadd(&individual_pairs, "nonbatch_individual_response") {
-                    error!("{}", msg);
-                    continue;
-                }
-
-                // Try to send individual response with retry
-                let mut retry = 0;
-                let max_retry = 2;
-
-                while retry < max_retry {
-                    match conn.xadd::<_, _, _, _, String>(response_stream, "*", &individual_pairs) {
-                        Ok(msg_id) => {
-                            if debug_level >= LogLevel::Info {
-                                info!("Individual response {} sent with ID: {}", idx + 1, msg_id);
-                            }
-                            break;
-                        },
-                        Err(e) => {
-                            if debug_level >= LogLevel::Warning {
-                                warn!("Failed to send individual response (attempt {}/{}): {}", 
-                                     retry + 1, max_retry, e);
-                            }
-                            retry += 1;
-                            if retry < max_retry {
-                                std::thread::sleep(std::time::Duration::from_millis(50 * (1 << retry)));
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
     
