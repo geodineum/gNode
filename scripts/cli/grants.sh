@@ -313,7 +313,7 @@ if key_file and os.path.isfile(key_file):
     try:
         content = open(key_file, "r", encoding="utf-8").read().strip()
         alg, sep, priv_hex = content.partition(":")
-        if sep and alg == "ed25519" and len(bytes.fromhex(priv_hex.strip())) >= 32:
+        if sep and alg in ("hybrid-ed25519-mldsa65", "ed25519") and len(bytes.fromhex(priv_hex.strip())) >= 32:
             sys.exit(0)
     except (OSError, ValueError):
         pass
@@ -382,7 +382,7 @@ def load_key(env_path, key_file):
         try:
             content = open(key_file, "r", encoding="utf-8").read().strip()
             alg, sep, priv_hex = content.partition(":")
-            if sep and alg == "ed25519":
+            if sep and alg in ("hybrid-ed25519-mldsa65", "ed25519"):
                 seed = bytes.fromhex(priv_hex.strip())
                 if len(seed) >= 32:
                     return derive_key(seed[:32])
