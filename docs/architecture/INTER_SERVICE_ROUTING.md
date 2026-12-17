@@ -17,8 +17,9 @@ Service A                      gNode Daemon                     Service B
     │                               ├── look up target format pref   │
     │                               ├── translate params if needed   │
     │                               ├── XADD to B's unified stream ─►│
-    │◄── relay ack ────────────────┤                                │
-    │   {relayed:true, target:...}  │                     processes ─┤
+    │   (no t=r XADD by default;    │                     processes ─┤
+    │    Deny/NotFound/Error →      │                                │
+    │    {A}:res:<id> + PQ receipt) │                                │
     │                               │                                │
     │◄── daemon sets {A}:res:<id> from B's reply carrying _rr ──────┤
 ```
@@ -28,7 +29,7 @@ Service A                      gNode Daemon                     Service B
 3. Permission check — may A reach B? (`GNODE_TOPO_CAN_REACH`; refused unless every condition holds)
 4. Format translation — if A speaks `standard_json` and B expects `compact_json`, params are converted automatically
 5. gNode posts the translated command to B's unified stream; the daemon stamps `_rr` (the stream the command was read from) and `ss` (that stream's site) over whatever the caller wrote
-6. A receives an immediate relay-accepted ack on its stream (so it doesn't time out)
+6. Relay verdicts (`Deny` / `NotFound` / `Error`) write directly to `{A}:res:<id>` plus a signed Hybrid PQ receipt on `{A}:gnode:receipts:{env}` without writing a legacy `t=r` entry to A's stream. The legacy `{relayed: true}` stream ack is retired by default (`GNODE_LEGACY_RELAY_ACK=false`; opt-in via `GNODE_LEGACY_RELAY_ACK=true`)
 7. B processes the command and answers on its own stream with `t=r`, `ri` and the `_rr` it was given
 8. gNode, reading B's stream, writes that reply to `{A}:res:<id>`, the key A polls (only for a command it forwarded to B)
 
@@ -185,6 +186,7 @@ Both services get their own consumer group on the shared stream. Communication i
 | `channel_close` | `channel_id` | Clean up channel (delete stream + metadata) |
 | `channel_info` | `channel_id` | Get channel metadata and stream stats |
 | `channel_list` | `site_filter`, `env_filter` | List active channels |
+| `pq_handshake` | `channel_id`, `pq_encapsulation_key_hex`, `[target_pq_encapsulation_key_hex]`, `[target_site]`, `[environment]` | Perform a 1-RTT NIST FIPS 203 **ML-KEM-768** post-quantum key-encapsulation handshake / re-key for end-to-end encrypted direct-channel envelopes |
 
 ### When to use which
 
@@ -264,6 +266,7 @@ If the target never responds, the source will not receive a response. The RelayT
 | `channel_close` | `{channel_id}` |
 | `channel_info` | `{channel_id}` |
 | `channel_list` | `{site_filter, env_filter}` |
+| `pq_handshake` | `{channel_id, pq_encapsulation_key_hex, target_pq_encapsulation_key_hex?, target_site?, environment?}` |
 
 ### Diagnostics
 
@@ -273,7 +276,7 @@ If the target never responds, the source will not receive a response. The RelayT
 
 ### Format commands
 
-Format detection/conversion is a base capability: the relay path uses the native `FormatProcessor` directly, and the same engine backs the daemon commands `register_format`, `list_formats`, `detect_format`, `convert_format` (CMS extension handlers; see COMMAND_SCHEMA.md).
+Format detection/conversion is a **base daemon** capability: the relay path uses the native `FormatProcessor` directly, and the base daemon itself exposes the `register_format`, `list_formats`, `detect_format`, and `convert_format` commands (not a CMS extension handler; see `COMMAND_SCHEMA.md`).
 
 | Function | Description |
 |----------|-------------|

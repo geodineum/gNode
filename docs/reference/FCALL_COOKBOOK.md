@@ -12,7 +12,7 @@
 
 ## §0 SYSTEM IDENTITY
 
-This cookbook provides **copy-pasteable** examples for the 10 most common gNode operations in 6 languages: CLI (valkey-cli), Python (redis-py), Node.js (ioredis), PHP (gNode-Client + raw), Rust (redis-rs), and Go (go-redis).
+This cookbook provides **copy-pasteable** examples for the 10 most common gNode operations in 6 languages: CLI (valkey-cli), Python (redis-py), Node.js (ioredis), PHP (gNode-Client + raw), Rust (`gNode-ClientRS` + raw `redis-rs`), and Go (go-redis).
 
 All examples assume:
 - ValKey running on `127.0.0.1:47445`
@@ -68,12 +68,16 @@ const client = new Redis({
 **PHP (gNode-Client)**:
 ```php
 // gNode-Client handles connection automatically via site.env
-$gnode = new \gNode\Client\GNodeClient();
+$gnode = \gCore\gNode\gNodeClient::forSite('staging_my_app', 'production');
 // All FCALL/XADD operations go through $gnode->execute($command, $params)
 ```
 
-**Rust (redis-rs)**:
+**Rust (`gNode-ClientRS` or raw `redis-rs`)**:
 ```rust
+// Option A: high-level reference client (`gNode-ClientRS` v0.1.0) handles
+// stream keys, RESP3 aliases, polling `{site}:res:{id}`, and PQ receipt checks.
+//
+// Option B: raw `redis-rs` direct connection:
 use redis::Client;
 
 let password = std::fs::read_to_string(".gnode/valkey_client_staging_my_app.password")
@@ -201,7 +205,7 @@ rdb.XAdd(ctx, &redis.XAddArgs{
 
 ## §3 Discover by Capability
 
-Find the entities of a layer whose facets and axis ranges match, in one index query on the one topology.
+Find the entities of a layer whose facets and axis ranges match. The daemon executes `geometric_discover` on its persistent local **Horon `0.21.0`** `.htt` projection (`GNODE_HORON_DIR`, push-synced from ValKey with O(1) generation checks) and returns matches alongside a deterministic SHA3-256 `QueryReceipt`.
 
 **CLI**:
 ```bash

@@ -4,18 +4,24 @@ gNode extensions are optional modules that add commands, Lua libraries, or
 both to a running daemon. They are loaded from:
 
 - `GNODE_EXT_<NAME>_PATH` env vars (unsigned, dev-only)
-- `GNODE_EXT_DIR/<subdir>` (signed, production)
+- `GNODE_EXT_DIR/<subdir>` (v1 build-staged / Lua extensions, signed, production)
+- `GNODE_EXT_WORKER_DIR/<subdir>` (v2 out-of-process IPC workers via `ext_supervisor`, `gnode-ext-ipc-v1`, signed, production)
 
-Signed extensions are verified at build time (`daemon/build.rs`) AND
-runtime (`daemon/src/extensions/mod.rs::verify_extension_signature`)
-against the Ed25519 public key at `daemon/src/ext_author.rs::AUTHOR_PUBKEY`.
+Signed extensions are verified at build time (`daemon/build.rs`), Lua load
+time (`daemon/src/extensions/mod.rs::verify_extension_signature` /
+`gnode-daemon verify-extension`), and v2 worker launch (`daemon/src/ext_supervisor.rs`)
+against the versioned, rotatable `daemon/src/ext_author.rs::AUTHOR_KEYSET`
+(primary Ed25519 key `key_id` `2ff9966fcad06b6d`, lifecycle
+`Active`/`Deprecated`/`Revoked`) plus optional NIST FIPS 204 **ML-DSA-65**
+companion signatures (`extension.pq.sig`, mandatory when
+`GNODE_EXT_REQUIRE_PQ=true`).
 
 This guide walks through:
-- the extension layout,
+- the extension layout (v1 build-staged & v2 out-of-process IPC worker),
 - the `extension.yaml` schema,
 - what the signature actually covers,
-- how to sign with `scripts/geodineum-sign-extensions.sh`,
-- and the clean-slate signer rotation procedure (rare).
+- how to sign with `scripts/geodineum-sign-extensions.sh` or `gnode-daemon sign-worker`,
+- and zero-downtime key rotation via `AUTHOR_KEYSET` & `gnode-daemon pq-keygen`.
 
 ---
 
@@ -24,18 +30,28 @@ This guide walks through:
 ```
 my-extension/
 ├── extension.yaml            # manifest (see §2)
-├── extension.sig             # Ed25519 signature (produced by sign script)
+├── extension.sig             # Ed25519 signature (produced by sign script / sign-worker)
+├── extension.pq.sig          # optional NIST FIPS 204 ML-DSA-65 signature (mandatory when GNODE_EXT_REQUIRE_PQ=true)
 ├── src/
-│   └── handlers/
+│   └── handlers/             # v1 build-staged Rust handlers (optional for pure-Lua or v2 workers)
 │       ├── foo.rs            # Rust handler, provides `register()`
 │       └── bar.rs
+├── bin/                      # v2 out-of-process worker binary (e.g. gnode-cms-worker)
 └── functions/
     └── gnode_foo.lua         # Lua library, FUNCTION LOAD'd on startup
 ```
 
-`src/handlers/` is optional for pure-Lua extensions.
+`src/handlers/` is optional for pure-Lua or v2 out-of-process worker extensions.
 `functions/` is optional for pure-Rust extensions.
 `extension.yaml` is always required.
+
+### Out-of-process v2 IPC workers (`ext_supervisor` / `gnode-ext-ipc-v1`)
+
+Heavy or third-party-dependency extensions (such as `gNode-CMS` / `gnode-cms-worker`)
+run out-of-process under `daemon/src/ext_supervisor.rs`:
+- Verified binary bytes are staged into a daemon-owned `0700`/`0500` directory (eliminating TOCTOU) and launched under `/usr/bin/prlimit` with `env_clear()` (zero daemon credential leakage).
+- Communication uses line-delimited JSON (`gnode-ext-ipc-v1`) over `stdin`/`stdout`, with host-mediated site-scoped `valkey_fcall` RPC so workers never hold raw ValKey credentials.
+- Anti-shadowing prevents workers from overriding core commands, and hard timeouts + a per-extension circuit breaker isolate crashes or hangs from `gnode-daemon`.
 
 ---
 
@@ -137,12 +153,17 @@ Every byte that ends up executing — Rust handlers, Lua functions —
 is hash-bound. An attacker who writes to `GNODE_EXT_DIR` can no longer
 swap `.rs` or `.lua` bodies while keeping the manifest signature valid.
 
-The signer and both verifiers (build.rs, runtime extensions/mod.rs)
-compute this canonical text byte-identically.
+The signer and all verifiers (`build.rs`, runtime `extensions/mod.rs`, `ext_supervisor.rs`)
+compute this canonical text byte-identically (format-version 1 for build-staged
+handler sources; format-version 2 for out-of-process worker binaries + Lua libs).
+When an ML-DSA-65 signing seed is supplied, `extension.pq.sig` (3,309 bytes) signs
+the same canonical text alongside `extension.sig`.
 
 ---
 
 ## 5. Signing an extension
+
+For v1 build-staged / Lua extensions:
 
 ```bash
 # First time: receive the priv key from the project author out-of-band,
@@ -166,6 +187,23 @@ To re-sign after editing a handler or Lua file:
     ~/my-extension --key ~/keys/ext_signer.key --force
 ```
 
+For v2 out-of-process worker extensions (and hybrid PQ signing with `extension.pq.sig`),
+use the offline `gnode-daemon` subcommands:
+
+```bash
+# Generate an offline hybrid Ed25519 + ML-DSA-65 author keypair + ext_author.rs snippet
+gnode-daemon pq-keygen --out ~/keys/author-v2
+
+# Sign a v2 worker directory (writes extension.sig and optionally extension.pq.sig)
+gnode-daemon sign-worker \
+    --dir ~/my-worker-extension \
+    --key ~/keys/author-v2/ed25519.key \
+    --pq-key ~/keys/author-v2/mldsa65.key
+```
+
+Set `GNODE_EXT_REQUIRE_PQ=true` in the daemon environment to require a valid
+ML-DSA-65 `extension.pq.sig` alongside `extension.sig`.
+
 ---
 
 ## 6. Installing a signed extension
@@ -186,29 +224,33 @@ At startup the daemon will:
 
 ---
 
-## 7. Signer rotation (rare)
+## 7. Signer rotation (zero-downtime via `AUTHOR_KEYSET`)
 
-The Ed25519 pubkey is baked into `daemon/src/ext_author.rs`. Rotating
-the signer requires a daemon re-release.
+Author signing identities live in the versioned `AUTHOR_KEYSET` slice in
+`daemon/src/ext_author.rs`, where each `AuthorKeyEntry` carries a `key_id`,
+an Ed25519 pubkey, an optional 1,952-byte ML-DSA-65 pubkey, and a lifecycle
+`AuthorKeyStatus` (`Active`, `Deprecated { sunset_epoch_s }`, or `Revoked`).
+
+Zero-downtime rotation:
 
 ```bash
-# 1. Generate a new keypair.
-/opt/geodineum/gNode/scripts/geodineum-gen-ext-keys.sh ~/new-ext-keys
+# 1. Generate a new hybrid Ed25519 + ML-DSA-65 keypair (offline).
+gnode-daemon pq-keygen --out ~/new-ext-keys
 
-# 2. Replace the baked-in pubkey.
-cp ~/new-ext-keys/ext_author.rs \
-   ~/gh/gNode/daemon/src/ext_author.rs
-
-# 3. Rebuild.
+# 2. Append the new `Active` entry to `AUTHOR_KEYSET` in `daemon/src/ext_author.rs`
+#    (keep the previous key `Active` or `Deprecated` during rollout).
+# 3. Rebuild and deploy `gnode-daemon`.
 cd ~/gh/gNode/daemon
 cargo build --release
 
-# 4. Re-sign every existing extension with the new priv key.
-for ext in ~/gh/pro/gNode/gNode-*; do
-    /opt/geodineum/gNode/scripts/geodineum-sign-extensions.sh \
-        "$ext" --key ~/new-ext-keys/ext_signer.key --force
-done
+# 4. Re-sign extensions with the new key (writes extension.sig + extension.pq.sig).
+gnode-daemon sign-worker --dir ~/my-worker-extension \
+    --key ~/new-ext-keys/ed25519.key \
+    --pq-key ~/new-ext-keys/mldsa65.key
+
+# 5. Once all deployed extensions are re-signed, mark the old `AUTHOR_KEYSET`
+#    entry `Deprecated` (with optional sunset) and later `Revoked`.
 ```
 
-Losing the private key permanently locks you out of signing new
-extensions under that identity. **Keep an off-machine backup.**
+Losing an active private key prevents signing new releases under that `key_id`
+until rotated in `AUTHOR_KEYSET`. **Keep an off-machine backup.**

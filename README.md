@@ -25,9 +25,10 @@ fields, one daemon serves many tenants and environments at once.
 
 All authoritative cluster state lives in ValKey - topology records, service registry,
 DAG edges, placement rings, reach labels and denies, telemetry. On top of that
-distributed write/relay bus, each daemon maintains a persistent local **Horon**
+distributed write/relay bus, each daemon maintains a persistent local **Horon `0.21.0`**
 `.htt` topology projection (`GNODE_HORON_DIR`, push-synced on register, deregister,
-placement, and health derivation, with O(1) ValKey generation checks on reads).
+placement, and health derivation, with O(1) ValKey generation checks on reads,
+dual-header Hybrid PQC checkpoints, and automatic legacy `.htt` PQ upgrade).
 Restart the daemon (or wipe `GNODE_HORON_DIR`) and it seamlessly hydrates from disk
 or reconciles from ValKey. It exposes no HTTP surface; the wire is RESP3 over ValKey
 (port 47445), and the protocol is the contract.
@@ -54,17 +55,19 @@ function can never be added or renamed without the doc failing until it matches.
 storage, the extension loader) is implementation. It changes without notice;
 nothing outside the daemon should build against Rust symbols.
 
-Most PHP callers never touch the wire at all - they use the reference client,
-**gNode-Client**, which turns the protocol into ordinary method calls.
+Most callers never touch the wire at all - PHP services use the reference client
+**gNode-Client**, and Rust services use **`gNode-ClientRS`** (`v0.1.0`), both of
+which turn the protocol into ordinary method calls.
 
 ## Capabilities
 
-- **One topology (ValKey bus + Horon discovery engine)** - a constellation has one
+- **One topology (ValKey bus + Horon `0.21.0` discovery engine)** - a constellation has one
   topology, `{<c>}:gnode:constellation`: nodes, components, sites, apps, daemons
   and their placements, declared by name and encoded by the daemon. ValKey owns
   distributed writes, DAG edges, weighted round-robin rings, and fail-closed REACH;
-  the daemon's persistent **Horon** `.htt` projection (`GNODE_HORON_DIR`) owns all
-  geometric discovery and ranking:
+  the daemon's persistent **Horon `0.21.0`** `.htt` projection (`GNODE_HORON_DIR`,
+  with dual-header Hybrid PQC checkpoints and automatic legacy `.htt` PQ upgrade)
+  owns all geometric discovery and ranking:
   - `geometric_discover` — find-by-capability (multi-valued `facets` any-of + AND),
     closed Q0.48 intervals across all 24 schema ordered `axes`, `layer` ranges,
     `absent` exclusion, strict pre-limit tenant isolation, and deterministic
@@ -80,10 +83,12 @@ Most PHP callers never touch the wire at all - they use the reference client,
     `spatial` or bounded `windowed_stream` retention, Q64.64 stratified shortfall,
     and exact Pareto frontiers.
 - **Post-Quantum Cryptography (`pq_crypto.rs`)** — NIST FIPS 204 **ML-DSA-65**
-  (Dilithium3) + hybrid **`hybrid-ed25519-mldsa65`** receipts, Horon checkpoints,
-  and `extension.pq.sig` verification; NIST FIPS 203 **ML-KEM-768** (Kyber768)
-  authenticated session envelopes; and a pure symmetric **`hmac-sha3-256`** MAC
-  fallback.
+  (Dilithium3) + hybrid **`hybrid-ed25519-mldsa65`** receipts (default; standalone
+  `ed25519` receipts are retired and rejected fail-closed, and legacy `ed25519:`
+  keyfiles auto-upgrade atomically to `hybrid-ed25519-mldsa65`), Horon `0.21.0`
+  dual-header checkpoints, and `extension.pq.sig` verification; NIST FIPS 203
+  **ML-KEM-768** (Kyber768) authenticated session envelopes (`pq_handshake`); and a
+  pure symmetric **`hmac-sha3-256`** MAC fallback.
 - **Lean Tera-free base + Out-of-process signed extensions (`gnode-ext-ipc-v1`)** —
   default `gnode-daemon` builds with zero `tera`, `lightningcss`, or `minifier`
   dependencies; `gNode-CMS` runs as a standalone `gnode-cms-worker` binary under
@@ -97,10 +102,12 @@ Most PHP callers never touch the wire at all - they use the reference client,
 - **Stateless multi-tenancy** - one daemon serves many `(site, environment)`
   pairs; DTAP environments stay isolated across relays.
 - **Signed extensions** - additional command and Lua surface loads only from
-  Ed25519-signed extension bundles verified against the baked-in author key.
-  A named multi-topology command set (`topo_*`, `registry_*`, `cross_*`) ships
-  this way as the **gNode-TOPO** extension (Chapter 2); dependency edges and the
-  Lua library are in the base daemon.
+  signed extension bundles verified against the versioned, rotatable
+  `AUTHOR_KEYSET` (`key_id` + `Active`/`Deprecated`/`Revoked` lifecycle) with
+  optional NIST FIPS 204 ML-DSA-65 `extension.pq.sig` companion signatures
+  (`GNODE_EXT_REQUIRE_PQ`). A named multi-topology command set (`topo_*`,
+  `registry_*`, `cross_*`) ships this way as the **gNode-TOPO** extension
+  (Chapter 2); dependency edges and the Lua library are in the base daemon.
 
 ## Contract
 
@@ -145,9 +152,9 @@ REDISCLI_AUTH="$AUTH" redis-cli -p 47445 FCALL_RO GNODE_SCHEMA_GET 0 geodineum 3
 ```
 
 From PHP, the same round-trip is `gNodeClient::forSite('mysite','production')`
-followed by ordinary method calls - see `gNode-Client/README.md`. Field shapes,
-aliases, and every command's parameters are in
-[`COMMAND_SCHEMA.md`](COMMAND_SCHEMA.md).
+followed by ordinary method calls - see `gNode-Client/README.md` (for Rust
+services, see `gNode-ClientRS` `v0.1.0`). Field shapes, aliases, and every
+command's parameters are in [`COMMAND_SCHEMA.md`](COMMAND_SCHEMA.md).
 
 ## Limits worth knowing
 
@@ -159,11 +166,18 @@ aliases, and every command's parameters are in
   response; poll within a few seconds and handle a missing key gracefully.
 - **Relay permission fails closed.** A pair that is not declared reachable is
   refused - see [`CONTRACT.md`](CONTRACT.md).
-- **Ordered-lane commands block their consumer thread** with no per-command
-  timeout; a slow Ordered handler stalls messages behind it. Reserve the Ordered
-  lane for commands that truly need it.
-- **The extension author key is single and baked in.** Rotating it means
-  recompiling the daemon; there is no key versioning.
+- **Ordered-lane commands execute synchronously** with a hard socket timeout
+  (`GNODE_ORDERED_TIMEOUT_MS`, default 5 s) and a per-tenant fail-fast bulkhead
+  (`ordered_lane.rs`), so one slow tenant cannot stall other tenants. Reserve
+  the Ordered lane for commands that truly need cross-request ordering.
+- **Standalone `ed25519` receipts are retired and rejected fail-closed.** Use the
+  default `hybrid-ed25519-mldsa65` (legacy `ed25519:` keyfiles auto-upgrade on
+  load), `ml-dsa-65`, or `hmac-sha3-256`.
+- **Extension author keys use a versioned, rotatable `AUTHOR_KEYSET`**
+  (`ext_author.rs`: `Active`/`Deprecated`/`Revoked` entries plus optional
+  ML-DSA-65 `extension.pq.sig`, enforced when `GNODE_EXT_REQUIRE_PQ=true`).
+  Zero-downtime rotation adds a new `Active` entry, re-signs with
+  `gnode-daemon sign-worker`, then deprecates/revokes the old entry.
 
 ## Collaborate
 

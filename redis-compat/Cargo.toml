@@ -1,0 +1,40 @@
+[package]
+name = "gnode-redis"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-change drop-in replacement for the Rust redis (0.26.1) crate with automatic Geodineum Constellation {<service_id>}:* namespace translation"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gnode_redis"
+path = "src/lib.rs"
+
+[features]
+default = ["acl", "geospatial", "keep-alive", "script", "sha1_smol", "streams"]
+acl = ["redis/acl"]
+geospatial = ["redis/geospatial"]
+keep-alive = ["redis/keep-alive"]
+script = ["redis/script"]
+sha1_smol = ["redis/sha1_smol"]
+streams = ["redis/streams"]
+aio = ["redis/aio", "dep:futures-util", "dep:tokio"]
+tokio-comp = ["aio", "redis/tokio-comp"]
+connection-manager = ["aio", "tokio-comp", "redis/connection-manager"]
+tls-native-tls = ["redis/tls-native-tls"]
+tokio-native-tls-comp = ["tokio-comp", "tls-native-tls", "redis/tokio-native-tls-comp"]
+r2d2 = ["redis/r2d2", "dep:r2d2"]
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", optional = true }
+gnode-proxy = { path = "../proxy" }
+num-bigint = "0.4"
+r2d2 = { version = "0.8", optional = true }
+rand = "0.8"
+redis = { version = "=0.26.1", default-features = false }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

@@ -11,6 +11,8 @@
 *.rdb
 # Rust
 /daemon/target/
+/proxy/target/
+/redis-compat/target/
 **/*.rs.bk
 /run/
 # Legacy test artifacts (PHP tests, benchmarks, etc.)

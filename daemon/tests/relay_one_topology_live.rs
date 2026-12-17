@@ -49,13 +49,14 @@ const SITE_STREAM: &str = "{nierto_com}:gnode:unified:production";
 fn an_entity_target_routes_to_a_placement_stream_by_the_ring() {
     let Some((mut conn, c)) = connect() else { return };
     let mut streams: HashMap<String, u32> = HashMap::new();
-    for _ in 0..30 {
+    for i in 0..30u64 {
         match resolve_one_topology(&mut conn, &c, "gflow", "nierto_com", SITE_STREAM) {
-            RelayDecision::Forward { target_site_id, target_stream_key, target_entity_id, target_placement } => {
+            RelayDecision::Forward { target_site_id, target_stream_key, target_entity_id, target_placement, rr_counter } => {
                 assert_eq!(target_site_id, "gflow");
                 assert_eq!(target_entity_id, "gflow");
                 assert!(target_placement.starts_with("gflow@"));
                 assert!(target_stream_key.starts_with("{gflow}:gnode:unified:production:"), "{target_stream_key}");
+                assert_eq!(rr_counter, Some(i + 1));
                 *streams.entry(target_stream_key).or_default() += 1;
             }
             other => panic!("{other:?}"),
@@ -70,7 +71,11 @@ fn an_entity_target_routes_to_a_placement_stream_by_the_ring() {
     assert!(matches!(resolve_one_topology(&mut conn, &c, "geodine", "nierto_com", SITE_STREAM), RelayDecision::NotFound(ref r) if r.contains("placement")),
         "a service with no placement is not routable");
     match resolve_one_topology(&mut conn, &c, "{other}:gnode:unified:production", "nierto_com", SITE_STREAM) {
-        RelayDecision::Forward { target_stream_key, target_placement, .. } => { assert_eq!(target_stream_key, "{other}:gnode:unified:production"); assert!(target_placement.is_empty()); }
+        RelayDecision::Forward { target_stream_key, target_placement, rr_counter, .. } => {
+            assert_eq!(target_stream_key, "{other}:gnode:unified:production");
+            assert!(target_placement.is_empty());
+            assert_eq!(rr_counter, None);
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -122,7 +127,7 @@ fn health(conn: &mut redis::Connection, site: &str) -> Vec<HashMap<String, Strin
 fn a_round_trip_on_a_placement_stream_is_credited_to_the_placement_exactly_once() {
     let Some((mut conn, c)) = connect() else { return };
     std::env::set_var("GNODE_SAMPLER", "write");
-    let RelayDecision::Forward { target_site_id, target_stream_key, target_entity_id, target_placement } = resolve_one_topology(&mut conn, &c, "gflow", "nierto_com", SITE_STREAM) else { panic!() };
+    let RelayDecision::Forward { target_site_id, target_stream_key, target_entity_id, target_placement, .. } = resolve_one_topology(&mut conn, &c, "gflow", "nierto_com", SITE_STREAM) else { panic!() };
     let forward = xadd(&mut conn, &target_stream_key, &[("t", "c"), ("id", "cid-7"), ("c", "run")]);
     roundtrip::note_departure(&mut conn, NS, "cid-7", &forward, &target_site_id, &target_entity_id, &target_placement, "run");
     c.depart(&mut conn, &target_placement, "cid-7", roundtrip::entry_ms(&forward).unwrap()).unwrap();
@@ -160,4 +165,302 @@ fn a_refused_relay_is_visible_on_the_key_the_caller_polls() {
     let body: serde_json::Value = serde_json::from_str(&body.expect("the verdict is on the origin's res key (M13)")).unwrap();
     assert_eq!(body["status"], "error");
     assert!(body["error"].as_str().unwrap().contains("denied"));
+}
+
+fn replay_smooth_wrr(ws: &[(&str, u64)], rr_counter: u64) -> String {
+    let total: u64 = ws.iter().map(|(_, w)| *w).sum();
+    let step = (rr_counter - 1) % total;
+    let mut cw = vec![0i64; ws.len()];
+    let mut pick = "";
+    for _ in 0..=step {
+        let mut best = 0usize;
+        for i in 0..ws.len() {
+            cw[i] += ws[i].1 as i64;
+            if cw[i] > cw[best] {
+                best = i;
+            }
+        }
+        cw[best] -= total as i64;
+        pick = ws[best].0;
+    }
+    pick.to_string()
+}
+
+fn read_receipt_entries(conn: &mut redis::Connection, stream: &str) -> Vec<HashMap<String, String>> {
+    let reply: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(stream)
+        .arg("-")
+        .arg("+")
+        .query(conn)
+        .unwrap();
+    reply
+        .ids
+        .iter()
+        .map(|e| {
+            e.map
+                .iter()
+                .map(|(k, v)| (k.clone(), redis::from_redis_value::<String>(v).unwrap()))
+                .collect()
+        })
+        .collect()
+}
+
+fn receipt_from_stream_fields(f: &HashMap<String, String>) -> gnode::integration::receipt::Receipt {
+    gnode::integration::receipt::Receipt {
+        correlation_id: f["cid"].clone(),
+        command: f["cmd"].clone(),
+        status: f["st"].clone(),
+        error: f.get("e").cloned(),
+        site: f["ss"].clone(),
+        node: f["sn"].clone(),
+        ts_ms: f["ts"].parse().unwrap(),
+        body_ref: f["bref"].clone(),
+        body_hash: f["bh"].clone(),
+        parent_id: f.get("pid").cloned(),
+        flow_id: f.get("fid").cloned(),
+        wait_ms: f.get("wait_ms").and_then(|s| s.parse().ok()),
+        work_ms: f.get("work_ms").and_then(|s| s.parse().ok()),
+        model: f.get("model").cloned(),
+        placement: f.get("placement").cloned(),
+        rr_counter: f.get("rr_counter").and_then(|s| s.parse().ok()),
+        v: f["v"].parse().unwrap(),
+        alg: f.get("alg").cloned().unwrap_or_default(),
+        sig: f.get("sig").cloned().unwrap_or_default(),
+        signer: f.get("signer").cloned().unwrap_or_default(),
+    }
+}
+
+#[test]
+#[ignore]
+fn routing_receipts_replay_every_placement_choice() {
+    use gnode::constellation::HEALTH_SLOT;
+    use gnode::integration::processor::resp3_protocol::OptimizedCommand;
+    use gnode::integration::receipt::{
+        body_hash, init_receipt_context, publish_pubkey, receipt_context, resolve_pubkey,
+        NodeSigner,
+    };
+    use gnode::integration::relay::reply::{
+        dispatch_body_json, emit_relay_dispatch_receipt, key_relay_verdict_with_routing_receipt,
+        RoutingMeta,
+    };
+
+    let Some((mut conn, c)) = connect() else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let s = TopologySchema::load(&root.join("config/topology_schema.yaml")).unwrap();
+
+    // Install deterministic Hybrid PQ node signer and publish its pubkey to `{geodineum}:gnode:receipt_pubkeys`.
+    init_receipt_context(
+        NodeSigner::from_hybrid_seed([0x29u8; 64]),
+        "node-alpha".to_string(),
+        "production".to_string(),
+    );
+    let ctx = receipt_context().expect("receipt context initialized");
+    assert_eq!(ctx.signer.alg_id(), "hybrid-ed25519-mldsa65");
+    publish_pubkey(&mut conn, &ctx.signer, NS).unwrap();
+
+    // Add standby node + weight-0 placement alongside existing 2:1 weighted placements
+    // (`gflow@node-alpha` w=2, `gflow@node-beta` w=1 seeded by `connect()`).
+    c.register(
+        &mut conn,
+        &encode(&s, &Declared::new("node-standby", "1", "global").word("node_role", "full_node")).unwrap(),
+    )
+    .unwrap();
+    let standby_p = Placement {
+        of: "gflow".into(),
+        on: "node-standby".into(),
+        env: "production".into(),
+        heartbeat: "gflow".into(),
+        heartbeat_env: None,
+        weight: 0,
+    };
+    c.place(
+        &mut conn,
+        &standby_p,
+        &encode(&s, &Declared::new(&standby_p.id(), "4.2", "production")).unwrap(),
+    )
+    .unwrap();
+
+    // Phase 1: 9 active weighted (2:1) dispatches, with dispatch #5 denied by CAN_REACH
+    // AFTER GNODE_TOPO_ROUTE incremented :rr:gflow (proving zero counter gaps!).
+    let mut expected_bhs: HashMap<u64, String> = HashMap::new();
+    for i in 1..=9u64 {
+        let cid = format!("req-rr-{i}");
+        let decision = resolve_one_topology(&mut conn, &c, "gflow", "nierto_com", SITE_STREAM);
+        let RelayDecision::Forward {
+            target_site_id,
+            target_stream_key,
+            target_entity_id,
+            target_placement,
+            rr_counter,
+        } = decision
+        else {
+            panic!("expected Forward on step {i}: {decision:?}");
+        };
+        assert_eq!(rr_counter, Some(i));
+        let routing_meta = RoutingMeta::new(&target_placement, rr_counter);
+
+        if i == 5 {
+            // Install a real bounded deny and verify CAN_REACH refuses it.
+            c.deny(&mut conn, "nierto_com", "gflow", 1_000, 50).unwrap();
+            let reach = c.can_reach(&mut conn, "nierto_com", "gflow", 1_010).unwrap();
+            assert!(!reach.allowed, "CAN_REACH must refuse during deny window");
+
+            let fields: HashMap<String, String> = [
+                ("t", "c"),
+                ("c", "run"),
+                ("id", cid.as_str()),
+                ("ss", "nierto_com"),
+                ("_rt", "gflow"),
+                ("p", "{}"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+            let cmd = OptimizedCommand::from_resp3_fields(format!("{i}-0"), fields).unwrap();
+            let verdict = gnode::daemon::Response {
+                id: cid.clone(),
+                status: "error".into(),
+                result: None,
+                error: Some(format!("Relay denied by policy: nierto_com may not reach gflow ({})", reach.reason)),
+                timestamp: 0.0,
+                batch_id: None,
+                sequence: None,
+            };
+            assert!(key_relay_verdict_with_routing_receipt(
+                &mut conn,
+                &cmd,
+                &verdict,
+                "nierto_com",
+                SITE_STREAM,
+                "refused",
+                Some(&routing_meta),
+            ));
+        } else {
+            let reach = c.can_reach(&mut conn, "nierto_com", "gflow", 2_000).unwrap();
+            assert!(reach.allowed, "CAN_REACH must allow outside deny window");
+            let fwd_id = xadd(&mut conn, &target_stream_key, &[("t", "c"), ("id", &cid), ("c", "run")]);
+            let emitted = emit_relay_dispatch_receipt(
+                &mut conn,
+                &cid,
+                "run",
+                "nierto_com",
+                SITE_STREAM,
+                &target_site_id,
+                &target_entity_id,
+                &target_stream_key,
+                Some(&fwd_id),
+                Some(&routing_meta),
+                None,
+            );
+            assert!(emitted.is_some(), "dispatch receipt must emit on step {i}");
+            expected_bhs.insert(
+                i,
+                body_hash(&dispatch_body_json(
+                    &target_site_id,
+                    &target_entity_id,
+                    &target_stream_key,
+                    Some(&target_placement),
+                    rr_counter,
+                )),
+            );
+        }
+    }
+
+    // Phase 2: mark both weighted placements dead -> standby failover takes rr_counter 10..=12.
+    for p in ["gflow@node-alpha", "gflow@node-beta"] {
+        c.set_derived(&mut conn, p, &[(HEALTH_SLOT, 0.25)], 1, "").unwrap();
+    }
+    for i in 10..=12u64 {
+        let cid = format!("req-rr-{i}");
+        let decision = resolve_one_topology(&mut conn, &c, "gflow", "nierto_com", SITE_STREAM);
+        let RelayDecision::Forward {
+            target_site_id,
+            target_stream_key,
+            target_entity_id,
+            target_placement,
+            rr_counter,
+        } = decision
+        else {
+            panic!("expected Forward on standby step {i}: {decision:?}");
+        };
+        assert_eq!(rr_counter, Some(i));
+        let routing_meta = RoutingMeta::new(&target_placement, rr_counter);
+        let fwd_id = xadd(&mut conn, &target_stream_key, &[("t", "c"), ("id", &cid), ("c", "run")]);
+        let emitted = emit_relay_dispatch_receipt(
+            &mut conn,
+            &cid,
+            "run",
+            "nierto_com",
+            SITE_STREAM,
+            &target_site_id,
+            &target_entity_id,
+            &target_stream_key,
+            Some(&fwd_id),
+            Some(&routing_meta),
+            None,
+        );
+        assert!(emitted.is_some(), "standby dispatch receipt must emit on step {i}");
+        expected_bhs.insert(
+            i,
+            body_hash(&dispatch_body_json(
+                &target_site_id,
+                &target_entity_id,
+                &target_stream_key,
+                Some(&target_placement),
+                rr_counter,
+            )),
+        );
+    }
+
+    // Read `{nierto_com}:gnode:receipts:production` and audit EVERY receipt.
+    let entries = read_receipt_entries(&mut conn, "{nierto_com}:gnode:receipts:production");
+    assert_eq!(entries.len(), 12, "all 12 routed requests (including refused #5 and standby 10..=12) must emit receipts");
+
+    let weighted_ring = [("gflow@node-alpha", 2u64), ("gflow@node-beta", 1u64)];
+    for (idx, fields) in entries.iter().enumerate() {
+        let expected_rr = (idx as u64) + 1;
+        let receipt = receipt_from_stream_fields(fields);
+
+        // 1. Strict Hybrid PQ signature verification against published `{geodineum}:gnode:receipt_pubkeys`.
+        assert_eq!(receipt.alg, "hybrid-ed25519-mldsa65");
+        let (reg_alg, pubkey) = resolve_pubkey(&mut conn, NS, &receipt.signer)
+            .expect("signer pubkey must resolve from {geodineum}:gnode:receipt_pubkeys");
+        assert_eq!(reg_alg, "hybrid-ed25519-mldsa65");
+        receipt
+            .verify_strict(&pubkey)
+            .unwrap_or_else(|e| panic!("receipt #{expected_rr} failed hybrid PQ verification: {e}"));
+
+        // 2. Contiguous rr_counter 1..=12 with zero gaps.
+        assert_eq!(
+            receipt.rr_counter,
+            Some(expected_rr),
+            "rr_counter must be contiguous 1..=N without gaps"
+        );
+        assert_eq!(receipt.correlation_id, format!("req-rr-{expected_rr}"));
+
+        // 3. Status + cryptographic body_hash commitment check.
+        if expected_rr == 5 {
+            assert_eq!(receipt.status, "refused");
+            assert!(receipt.error.as_deref().unwrap_or("").contains("denied"));
+        } else {
+            assert_eq!(receipt.status, "relayed");
+            assert_eq!(
+                receipt.body_hash,
+                expected_bhs[&expected_rr],
+                "dispatch_json must be cryptographically bound into bh under hybrid PQ signature"
+            );
+        }
+
+        // 4. Pure replay from rr_counter + weights reproduces 100% of placement choices.
+        let replayed = if expected_rr <= 9 {
+            replay_smooth_wrr(&weighted_ring, expected_rr)
+        } else {
+            "gflow@node-standby".to_string()
+        };
+        assert_eq!(
+            receipt.placement.as_deref(),
+            Some(replayed.as_str()),
+            "pure WRR/standby replay mismatch at rr_counter={expected_rr}"
+        );
+    }
 }

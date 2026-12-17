@@ -112,6 +112,47 @@ pub fn key_relay_verdict(
     }
 }
 
+/// Routing metadata produced by `GNODE_TOPO_ROUTE` for durable receipt auditing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingMeta {
+    pub placement: Option<String>,
+    pub rr_counter: Option<u64>,
+}
+
+impl RoutingMeta {
+    pub fn new(placement: &str, rr_counter: Option<u64>) -> Self {
+        Self {
+            placement: if placement.is_empty() {
+                None
+            } else {
+                Some(placement.to_string())
+            },
+            rr_counter,
+        }
+    }
+}
+
+/// Deterministic JSON payload committed into `bh` (`body_hash`) for relay
+/// dispatch receipts so routing metadata (`placement`, `rr_counter`, target)
+/// is cryptographically bound under the `hybrid-ed25519-mldsa65` signature
+/// without altering `v=1` `canonical_bytes()`.
+pub fn dispatch_body_json(
+    target_site: &str,
+    target_entity: &str,
+    target_stream: &str,
+    placement: Option<&str>,
+    rr_counter: Option<u64>,
+) -> String {
+    serde_json::json!({
+        "placement": placement,
+        "rr_counter": rr_counter,
+        "target_entity": target_entity,
+        "target_site": target_site,
+        "target_stream": target_stream,
+    })
+    .to_string()
+}
+
 /// Key a relay verdict (`Deny` / `NotFound` / `Error`) on `{origin}:res:{id}`
 /// AND emit a signed Hybrid PQ receipt (`st="refused"` or `"failed"`) to
 /// `{origin}:gnode:receipts:{env}`. Replaces the legacy `t=r` stream XADD.
@@ -122,6 +163,30 @@ pub fn key_relay_verdict_with_receipt(
     fallback_site: &str,
     stream_key: &str,
     receipt_status: &str,
+) -> bool {
+    key_relay_verdict_with_routing_receipt(
+        conn,
+        cmd,
+        response,
+        fallback_site,
+        stream_key,
+        receipt_status,
+        None,
+    )
+}
+
+/// Like [`key_relay_verdict_with_receipt`], additionally stamping optional
+/// `placement` and `rr_counter` from `GNODE_TOPO_ROUTE` so `CAN_REACH` denials
+/// after `:rr:<service>` was incremented leave zero counter gaps on the
+/// receipt stream.
+pub fn key_relay_verdict_with_routing_receipt(
+    conn: &mut Connection,
+    cmd: &crate::integration::processor::resp3_protocol::OptimizedCommand,
+    response: &crate::daemon::Response,
+    fallback_site: &str,
+    stream_key: &str,
+    receipt_status: &str,
+    routing: Option<&RoutingMeta>,
 ) -> bool {
     let command = cmd.to_command();
     let Some(plan) = crate::integration::response_key::plan(&command, fallback_site, response) else {
@@ -147,12 +212,15 @@ pub fn key_relay_verdict_with_receipt(
         &command.site_id
     };
     let now = crate::integration::receipt::now_ms();
-    let env = crate::integration::receipt::env_from_stream_key(stream_key)
+    let env = crate::config::env_of_stream_key(stream_key)
+        .or_else(|| crate::integration::receipt::env_from_stream_key(stream_key))
         .map(String::from)
         .or_else(|| crate::integration::receipt::receipt_context().map(|c| c.environment.clone()));
+    let placement = routing.and_then(|m| m.placement.clone());
+    let rr_counter = routing.and_then(|m| m.rr_counter);
     if let (Some(env), Some(receipt)) = (
         env,
-        crate::integration::receipt::signed_response_receipt(
+        crate::integration::receipt::signed_response_receipt_with_routing(
             &plan.request_id,
             &command.command,
             receipt_status,
@@ -161,6 +229,8 @@ pub fn key_relay_verdict_with_receipt(
             &plan.key,
             &plan.json,
             now,
+            placement,
+            rr_counter,
         ),
     ) {
         match crate::integration::receipt::emit_receipt(conn, &receipt, &env, now) {
@@ -173,6 +243,73 @@ pub fn key_relay_verdict_with_receipt(
     }
 
     keyed
+}
+
+/// Emit a signed Hybrid PQ routing/dispatch receipt to `{origin_site}:gnode:receipts:{env}`.
+///
+/// Commits `placement`, `rr_counter`, `target_site`, `target_entity`, and
+/// `target_stream` into `bh = body_hash(&dispatch_json)` so routing metadata is
+/// cryptographically bound under the `hybrid-ed25519-mldsa65` signature without
+/// altering `v=1` `canonical_bytes()`. Sets `bref = format!("{target_stream}:{forward_entry_id}")`
+/// and `st = "relayed"` on XADD success, or `bref = target_stream` and `st = "failed"`
+/// on XADD error.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_relay_dispatch_receipt(
+    conn: &mut Connection,
+    correlation_id: &str,
+    command: &str,
+    origin_site: &str,
+    origin_stream: &str,
+    target_site: &str,
+    target_entity: &str,
+    target_stream: &str,
+    forward_entry_id: Option<&str>,
+    routing: Option<&RoutingMeta>,
+    error: Option<String>,
+) -> Option<String> {
+    let env = crate::config::env_of_stream_key(origin_stream)
+        .or_else(|| crate::integration::receipt::env_from_stream_key(origin_stream))
+        .map(String::from)
+        .or_else(|| crate::integration::receipt::receipt_context().map(|c| c.environment.clone()))?;
+    let placement = routing.and_then(|m| m.placement.clone());
+    let rr_counter = routing.and_then(|m| m.rr_counter);
+    let dispatch_json = dispatch_body_json(
+        target_site,
+        target_entity,
+        target_stream,
+        placement.as_deref(),
+        rr_counter,
+    );
+    let (status, bref) = match forward_entry_id {
+        Some(eid) if !eid.is_empty() => ("relayed", format!("{target_stream}:{eid}")),
+        _ => ("failed", target_stream.to_string()),
+    };
+    let now = crate::integration::receipt::now_ms();
+    let receipt = crate::integration::receipt::signed_response_receipt_with_routing(
+        correlation_id,
+        command,
+        status,
+        error,
+        origin_site,
+        &bref,
+        &dispatch_json,
+        now,
+        placement,
+        rr_counter,
+    )?;
+    match crate::integration::receipt::emit_receipt(conn, &receipt, &env, now) {
+        Ok(id) => {
+            crate::integration::receipt::log_first_emission(
+                &crate::integration::receipt::receipt_stream_key(origin_site, &env),
+                &id,
+            );
+            Some(id)
+        }
+        Err(e) => {
+            warn!("relay dispatch receipt emit failed for {}: {}", correlation_id, e);
+            None
+        }
+    }
 }
 
 pub fn carry_correlation_id(forwarded: &mut crate::integration::processor::resp3_protocol::OptimizedCommand) {

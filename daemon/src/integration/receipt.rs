@@ -56,7 +56,7 @@ pub struct Receipt {
     pub correlation_id: String,
     /// The command / action this receipt is for.
     pub command: String,
-    /// `ok` | `failed` | `refused`.
+    /// `ok` | `failed` | `refused` | `relayed`.
     pub status: String,
     /// Failure reason when `status != ok`.
     pub error: Option<String>,
@@ -85,6 +85,10 @@ pub struct Receipt {
     pub work_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rr_counter: Option<u64>,
 
     // ── signature envelope ──
     /// Schema version.
@@ -131,6 +135,8 @@ impl Receipt {
             wait_ms: None,
             work_ms: None,
             model: None,
+            placement: None,
+            rr_counter: None,
             v: RECEIPT_SCHEMA_VERSION,
             alg: String::new(),
             sig: String::new(),
@@ -217,6 +223,8 @@ impl Receipt {
         if let Some(w) = self.wait_ms { f.push(("wait_ms".to_string(), w.to_string())); }
         if let Some(w) = self.work_ms { f.push(("work_ms".to_string(), w.to_string())); }
         if let Some(m) = &self.model { f.push(("model".to_string(), m.clone())); }
+        if let Some(p) = &self.placement { f.push(("placement".to_string(), p.clone())); }
+        if let Some(c) = self.rr_counter { f.push(("rr_counter".to_string(), c.to_string())); }
         if !self.alg.is_empty() { f.push(("alg".to_string(), self.alg.clone())); }
         if !self.sig.is_empty() { f.push(("sig".to_string(), self.sig.clone())); }
         if !self.signer.is_empty() { f.push(("signer".to_string(), self.signer.clone())); }
@@ -794,7 +802,8 @@ pub fn env_from_stream_key(stream_key: &str) -> Option<&str> {
 /// Build and SIGN a response receipt from the emission context. Returns None —
 /// emit nothing — when no context is installed or signing fails: an unsigned
 /// receipt never enters the shared stream. `response_status` is the reply's
-/// wire status (`ok` passes through; anything else records as `failed`).
+/// wire status (`ok`, `refused`, and `relayed` pass through; anything else
+/// records as `failed`).
 #[allow(clippy::too_many_arguments)]
 pub fn signed_response_receipt(
     correlation_id: &str,
@@ -806,10 +815,42 @@ pub fn signed_response_receipt(
     body_json: &str,
     now_ms: u64,
 ) -> Option<Receipt> {
+    signed_response_receipt_with_routing(
+        correlation_id,
+        command,
+        response_status,
+        error,
+        site,
+        body_ref,
+        body_json,
+        now_ms,
+        None,
+        None,
+    )
+}
+
+/// Build and SIGN a response/routing receipt from the emission context,
+/// attaching optional `placement` and monotonic `:rr:<service>` `rr_counter`
+/// operational fields. Signs using the node's strict Hybrid PQ signer
+/// (`hybrid-ed25519-mldsa65` by default; standalone `ed25519` refused).
+#[allow(clippy::too_many_arguments)]
+pub fn signed_response_receipt_with_routing(
+    correlation_id: &str,
+    command: &str,
+    response_status: &str,
+    error: Option<String>,
+    site: &str,
+    body_ref: &str,
+    body_json: &str,
+    now_ms: u64,
+    placement: Option<String>,
+    rr_counter: Option<u64>,
+) -> Option<Receipt> {
     let ctx = receipt_context()?;
     let status = match response_status {
         "ok" => "ok",
         "refused" => "refused",
+        "relayed" => "relayed",
         _ => "failed",
     };
     let mut receipt = Receipt::for_response(
@@ -823,6 +864,8 @@ pub fn signed_response_receipt(
         body_ref,
         body_json,
     );
+    receipt.placement = placement.filter(|p| !p.is_empty());
+    receipt.rr_counter = rr_counter;
     if let Err(e) = receipt.sign(&ctx.signer) {
         log::warn!("receipt signing failed for {} — receipt suppressed: {}", correlation_id, e);
         return None;
@@ -1278,5 +1321,90 @@ mod tests {
         assert_eq!(mr.alg, "hmac-sha3-256");
         assert!(mr.verify(&mac_key));
         assert!(!mr.verify(&[0x11u8; 32]));
+    }
+
+    #[test]
+    fn test_routing_fields_emit_omit_and_preserve_canonical_bytes_and_hybrid_sig() {
+        // Without routing metadata: placement and rr_counter are omitted on the wire.
+        let mut plain = Receipt::for_response(
+            "req-1", "cmd", "ok", None, "site", "node", 42, "ref", "body",
+        );
+        let plain_fields = plain.to_fields();
+        assert!(!plain_fields.iter().any(|(k, _)| k == "placement"));
+        assert!(!plain_fields.iter().any(|(k, _)| k == "rr_counter"));
+
+        // With routing metadata: canonical_bytes() and golden vector signature are bit-identical!
+        let raw = include_str!("../../tests/receipt-vectors.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid receipt-vectors.json");
+        let hyb = &v["hybrid_ed25519_mldsa65"];
+        let seed_bytes: [u8; 64] = unhex(hyb["signer_key"]["seed_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let signer = NodeSigner::from_hybrid_seed(seed_bytes);
+
+        let mut with_routing = plain.clone();
+        with_routing.placement = Some("gflow@node-alpha".to_string());
+        with_routing.rr_counter = Some(7);
+
+        plain.sign(&signer).unwrap();
+        with_routing.sign(&signer).unwrap();
+
+        assert_eq!(
+            plain.canonical_bytes(),
+            with_routing.canonical_bytes(),
+            "operational routing fields must never alter v=1 canonical_bytes()"
+        );
+        assert_eq!(
+            with_routing.sig,
+            hyb["signature_hex"].as_str().unwrap(),
+            "golden hybrid signature must remain bit-identical"
+        );
+        assert!(with_routing.verify(signer.public_bytes()));
+
+        let rf = with_routing.to_fields();
+        assert!(rf.iter().any(|(k, val)| k == "placement" && val == "gflow@node-alpha"));
+        assert!(rf.iter().any(|(k, val)| k == "rr_counter" && val == "7"));
+
+        // Relayed dispatch receipt with deterministic dispatch_json bound into bh:
+        let dispatch_json = crate::integration::relay::reply::dispatch_body_json(
+            "gflow",
+            "gflow",
+            "{gflow}:gnode:unified:production:node-alpha",
+            Some("gflow@node-alpha"),
+            Some(1),
+        );
+        let mut relayed = Receipt::for_response(
+            "req-relay-1",
+            "run",
+            "relayed",
+            None,
+            "nierto_com",
+            "node-alpha",
+            1_700_000_000_000,
+            "{gflow}:gnode:unified:production:node-alpha:1700000000000-0",
+            &dispatch_json,
+        );
+        relayed.placement = Some("gflow@node-alpha".to_string());
+        relayed.rr_counter = Some(1);
+        relayed.sign(&signer).unwrap();
+
+        assert_eq!(relayed.alg, "hybrid-ed25519-mldsa65");
+        assert_eq!(relayed.status, "relayed");
+        assert!(relayed.verify(signer.public_bytes()));
+        assert!(relayed.verify_strict(signer.public_bytes()).is_ok());
+
+        // Tampering the committed dispatch body hash breaks verification.
+        let mut tampered = relayed.clone();
+        tampered.body_hash = body_hash(
+            &crate::integration::relay::reply::dispatch_body_json(
+                "gflow",
+                "gflow",
+                "{gflow}:gnode:unified:production:node-beta",
+                Some("gflow@node-beta"),
+                Some(1),
+            ),
+        );
+        assert!(!tampered.verify(signer.public_bytes()));
     }
 }

@@ -178,7 +178,12 @@ impl Constellation {
         if r.len() < 3 {
             return Err(GeometricError::InvalidState(format!("route reply too short: {r:?}")));
         }
-        Ok(Routed { placement: r[0].clone(), node: r[1].clone(), standby: r[2] == "standby" })
+        Ok(Routed {
+            placement: r[0].clone(),
+            node: r[1].clone(),
+            standby: r[2] == "standby",
+            rr_counter: r.get(3).and_then(|s| s.parse::<u64>().ok()),
+        })
     }
 
     pub fn can_reach(&self, conn: &mut redis::Connection, caller: &str, target: &str, now_ms: u64) -> Result<Reach> {
@@ -261,6 +266,7 @@ pub struct Routed {
     pub placement: String,
     pub node: String,
     pub standby: bool,
+    pub rr_counter: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

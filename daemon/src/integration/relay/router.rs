@@ -19,6 +19,8 @@ pub enum RelayDecision {
         target_entity_id: String,
         /// The placement the share was imposed on (one topology); empty on the legacy path.
         target_placement: String,
+        /// Monotonic `:rr:<service>` counter returned by `GNODE_TOPO_ROUTE` (`None` on explicit stream-key forward).
+        rr_counter: Option<u64>,
     },
     /// Target is on the SAME site — process locally (not a relay)
     Local,
@@ -91,6 +93,7 @@ pub fn resolve_one_topology(
             Some(s) => RelayDecision::Forward {
                 target_site_id: s.to_string(), target_stream_key: relay_target.to_string(),
                 target_entity_id: String::new(), target_placement: String::new(),
+                rr_counter: None,
             },
             None => RelayDecision::Error("Could not extract site_id from stream key".to_string()),
         };
@@ -136,12 +139,20 @@ pub fn resolve_one_topology(
     }
     match c.route(conn, &service_id) {
         Ok(routed) => {
-            debug!("Routed '{}' to placement {} on {}{}", service_id, routed.placement, routed.node, if routed.standby { " (standby)" } else { "" });
+            debug!(
+                "Routed '{}' to placement {} on {}{} (rr={:?})",
+                service_id,
+                routed.placement,
+                routed.node,
+                if routed.standby { " (standby)" } else { "" },
+                routed.rr_counter
+            );
             RelayDecision::Forward {
                 target_site_id: service_id.clone(),
                 target_stream_key: crate::config::build_placement_stream_key(&service_id, env, &routed.node),
                 target_entity_id: service_id,
                 target_placement: routed.placement,
+                rr_counter: routed.rr_counter,
             }
         }
         Err(e) => RelayDecision::NotFound(format!("'{}' has no healthy active placement: {}", service_id, e)),

@@ -146,15 +146,25 @@ fn weighted_round_robin_with_standby_and_ring_exit() {
     register(&mut conn, "node-c", "1", "global", "{}", r#"{"node_role":"edge"}"#);
     place(&mut conn, "gflow@node-c", "4.2", "gflow", "node-c", "gflow", "1");
     let mut counts: HashMap<String, u32> = HashMap::new();
-    for _ in 0..7000 {
+    for i in 0..7000u64 {
         let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
+        assert_eq!(r.len(), 4, "GNODE_TOPO_ROUTE must return [placement, node, mode, rr_counter]: {r:?}");
+        assert_eq!(r[2], "ring");
+        assert_eq!(r[3], (i + 1).to_string(), "monotonic rr_counter");
         *counts.entry(r[0].clone()).or_default() += 1;
     }
     assert_eq!(counts["gflow@node-alpha"], 3000);
     assert_eq!(counts["gflow@node-beta"], 3000);
     assert_eq!(counts["gflow@node-c"], 1000);
     assert!(!counts.contains_key("gflow@laptop"), "standby takes nothing while the ring is served");
-    let first: Vec<Vec<String>> = (0..7).map(|_| fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap()).collect();
+    let first: Vec<Vec<String>> = (0..7u64)
+        .map(|i| {
+            let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
+            assert_eq!(r.len(), 4);
+            assert_eq!(r[3], (7001 + i).to_string());
+            r
+        })
+        .collect();
     assert_eq!(first.iter().filter(|r| r[0] == "gflow@node-alpha").count(), 3, "one smooth cycle: {first:?}");
     assert_ne!(first[0][0], first[1][0], "smooth, not a,a,a,b,b,b,c");
 
@@ -165,14 +175,20 @@ fn weighted_round_robin_with_standby_and_ring_exit() {
     }
     let upd = format!(r#"{{"18":{{"pd":0.5,"pr":"{}","s":"{}"}}}}"#, (0.5f64 * 2f64.powi(64)) as i128, score(0.5));
     let _: String = fcall(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@node-c", &upd, "", "", "1", "", ""]).unwrap();
-    for _ in 0..20 {
+    for i in 0..20u64 {
         let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
-        assert_eq!(r[0], "gflow@laptop"); assert_eq!(r[2], "standby");
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0], "gflow@laptop");
+        assert_eq!(r[2], "standby");
+        assert_eq!(r[3], (7008 + i).to_string(), "standby failover preserves monotonic rr_counter");
     }
     let upd = format!(r#"{{"17":{{"pd":1.0,"pr":"{}","s":"{}"}}}}"#, 1i128 << 64, score(1.0));
     let _: String = fcall(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@node-beta", &upd, "", "", "1", "", ""]).unwrap();
     let r: Vec<String> = fcall(&mut conn, "GNODE_TOPO_ROUTE", &["gflow"]).unwrap();
+    assert_eq!(r.len(), 4);
     assert_eq!(r[0], "gflow@node-beta", "standby released when a weighted placement is healthy again");
+    assert_eq!(r[2], "ring");
+    assert_eq!(r[3], "7028");
     refused(&mut conn, "GNODE_TOPO_SET_DERIVED", &["gflow@node-beta", r#"{"3":{"pd":0.1,"pr":"1"}}"#, "", "", "1", "", ""], "not a derived axis");
     let v: String = fcall(&mut conn, "GNODE_TOPO_VERIFY", &[]).unwrap();
     assert_eq!(v, "OK");

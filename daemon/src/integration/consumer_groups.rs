@@ -1545,7 +1545,8 @@ pub fn create_environment_stream_worker_dynamic(
                                         );
 
                                         match decision {
-                                            crate::integration::relay::RelayDecision::Forward { ref target_site_id, ref target_stream_key, ref target_entity_id, ref target_placement } => {
+                                            crate::integration::relay::RelayDecision::Forward { ref target_site_id, ref target_stream_key, ref target_entity_id, ref target_placement, rr_counter } => {
+                                                let routing_meta = crate::integration::relay::reply::RoutingMeta::new(target_placement, rr_counter);
                                                 let ns = crate::daemon::GNodeDaemon::get_topology_namespace();
                                                 // --- Permission: REACH + deny list, fail closed (D8).
                                                 let policy = {
@@ -1569,13 +1570,14 @@ pub fn create_environment_stream_worker_dynamic(
                                                             batch_id: None,
                                                             sequence: None,
                                                         };
-                                                        crate::integration::relay::reply::key_relay_verdict_with_receipt(
+                                                        crate::integration::relay::reply::key_relay_verdict_with_routing_receipt(
                                                             &mut conn,
                                                             cmd,
                                                             &err_response,
                                                             stream_site_id,
                                                             current_unified_stream,
                                                             "refused",
+                                                            Some(&routing_meta),
                                                         );
                                                         continue; // Skip this relay, process next command
                                                     }
@@ -1642,6 +1644,20 @@ pub fn create_environment_stream_worker_dynamic(
                                                             }
                                                         }
 
+                                                        crate::integration::relay::reply::emit_relay_dispatch_receipt(
+                                                            &mut conn,
+                                                            &forwarded.id,
+                                                            &cmd.command,
+                                                            stream_site_id,
+                                                            current_unified_stream,
+                                                            target_site_id,
+                                                            target_entity_id,
+                                                            target_stream_key,
+                                                            Some(&forward_entry_id),
+                                                            Some(&routing_meta),
+                                                            None,
+                                                        );
+
                                                         // Track for response forwarding
                                                         relay_tracker.track(crate::integration::relay::PendingRelay {
                                                             command_id: cmd.id.clone(),
@@ -1657,6 +1673,19 @@ pub fn create_environment_stream_worker_dynamic(
                                                     },
                                                     Err(e) => {
                                                         warn!("Relay XADD failed for '{}' -> {}: {}", cmd.command, target_stream_key, e);
+                                                        crate::integration::relay::reply::emit_relay_dispatch_receipt(
+                                                            &mut conn,
+                                                            &forwarded.id,
+                                                            &cmd.command,
+                                                            stream_site_id,
+                                                            current_unified_stream,
+                                                            target_site_id,
+                                                            target_entity_id,
+                                                            target_stream_key,
+                                                            None,
+                                                            Some(&routing_meta),
+                                                            Some(format!("Relay XADD failed: {}", e)),
+                                                        );
                                                         false
                                                     }
                                                 };

@@ -1396,7 +1396,7 @@ server.register_function{
             local n = server.call('INCR', tk .. ':rr:' .. svc)
             local p = standby[((n - 1) % #standby) + 1]
             local r = load_record(tk, p)
-            return { p, r and r.on or '', 'standby' }
+            return { p, r and r.on or '', 'standby', tostring(n) }
         end
         local n = server.call('INCR', tk .. ':rr:' .. svc)
         local step = (n - 1) % total
@@ -1410,7 +1410,7 @@ server.register_function{
             pick = ws[best].p
         end
         local r = load_record(tk, pick)
-        return { pick, r and r.on or '', 'ring' }
+        return { pick, r and r.on or '', 'ring', tostring(n) }
     end
 }
 

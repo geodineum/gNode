@@ -26,12 +26,23 @@ ACL_CLIENT_COMMANDS=(
     +xread +xreadgroup +xadd +xack +xclaim +xpending +xinfo +xlen +xtrim +xrange +xrevrange +xgroup +xdel
     +fcall +fcall_ro
     +get +set +setex +setnx +del +exists +ttl +expire +mget +mset +incr +decr +incrby +decrby
-    +hget +hset +hgetall +hdel +hexists +hkeys +hvals +hincrby +hmget +hmset
+    +hget +hset +hgetall +hdel +hexists +hkeys +hvals +hlen +hincrby +hmget +hmset
     +sadd +smembers +sismember +srem +scard
     +lpush +rpush +lpop +rpop +lrange +llen +lindex +ltrim
     +zadd +zrange +zrevrange +zrem +zscore +zcard
     +ping +publish +auth +select +info "+client|id" "+client|getname" "+client|setname" "+client|setinfo"
     +multi +exec +discard +time +type +object
+)
+
+# Per-tenant ValKey proxy ACL commands (SPEC-VALKEY-PROXY.md D6).
+ACL_PROXY_COMMANDS=(
+    +@read +@write +@list +@hash +@set +@sortedset +@string +@stream +@pubsub +@transaction +@connection
+    +fcall +fcall_ro +eval +evalsha +eval_ro "+script|load" "+script|exists" +scan
+    -@dangerous -@admin
+    "-function|load" "-function|delete" "-function|flush" "-function|restore"
+    "-script|flush" "-script|kill"
+    -keys -flushdb -flushall -swapdb -move -migrate -sort -debug -config -acl
+    -module -cluster -replicaof -shutdown -save -bgsave -bgrewriteaof -monitor
 )
 
 # "+scan" or "-scan" for the manifest at $1 and the shape at $2. The manifest's

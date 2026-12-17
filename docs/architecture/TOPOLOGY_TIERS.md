@@ -43,6 +43,22 @@ The daemon holding the constellation's writer lease (`{<c>}:gnode:cluster:writer
 
 A relayed command resolves once over the target service's ring (exact weighted round-robin over healthy active placements) and is addressed to the chosen placement. Before it is forwarded, `GNODE_TOPO_CAN_REACH` decides: the target sits below the caller or is a declared peer, the environment matches or is global, the target's `requires` labels are a subset of the caller's `holds`, and no live deny exists. Anything else is refused; there is no default allow. Operators add and remove denies with `geodineum gnode deny` and `undeny`. See `INTER_SERVICE_ROUTING.md`.
 
+## Horon `0.21.0` `.htt` Projection & Discovery
+
+While ValKey remains the authoritative distributed bus for writes, DAG edges, weighted round-robin rings, and fail-closed REACH checks, each daemon maintains a persistent local **Horon `0.21.0`** `.htt` spatial projection under `GNODE_HORON_DIR` (`daemon/src/horon_mesh.rs`). The projection is push-synced on register, deregister, placement, and health derivation, guarded by O(1) ValKey generation (`GNODE_TOPO_GEN`) checks on reads, and supports dual-header Hybrid PQC checkpoints with automatic legacy `.htt` PQ upgrade.
+
+Discovery and simulation commands execute directly on the Horon projection (replacing the retired Lua scan functions `GNODE_TOPO_QUERY` / `GNODE_TOPO_ORDER`):
+
+- `geometric_discover` — find-by-capability across `layer`, `facets` (any-of + AND), closed Q0.48 intervals on schema ordered `axes`, and `absent` exclusions, with strict pre-limit tenant isolation and a deterministic SHA3-256 `QueryReceipt`.
+- `stratified_discover` — two-stage Q64.64 asymmetric shortfall ranking.
+- `pareto_discover` — exact multi-objective Pareto non-dominated frontier queries.
+- `topology_checkpoint` — dual Ed25519 + hybrid ML-DSA-65 (FIPS 204) signed checkpoints for zero-credential edge mirrors.
+- `topology_what_if` — dry-run routing and placement simulation without mutating ValKey state.
+
+### Custom Spatial Horon Topologies
+
+Independent spatial `.htt` cartridges (e.g. `users`, `actions`, `logs-anomalies`) can also be provisioned via `daemon/src/integration/handlers/custom_topology.rs` (`custom_topo_create`, `custom_topo_list`, `custom_topo_upsert`, `custom_topo_delete_entity`, `custom_topo_discover`, `custom_topo_checkpoint`, `custom_topo_drop`) with `spatial` or bounded `windowed_stream` retention, Q64.64 stratified shortfall, and exact Pareto frontiers.
+
 ## Named topologies
 
 `{<c>}:gnode:topo:<name>` with the registry `{<c>}:gnode:topo:registry` (and `{<c>}:gnode:topo:by_type:<t>`): independent topologies built on the same library, created by the gNode-TOPO extension.
@@ -63,3 +79,5 @@ Schema-driven with i18n aliases (Dutch: `acceptatie` is acceptance).
 | `daemon/config/topology_schema.yaml` | Shapes, axes, vocabularies |
 | `daemon/config/dtap_schema.yaml` | DTAP prefix to environment mapping |
 | `daemon/functions/gnode_topo.lua` | The topology library |
+| `daemon/src/horon_mesh.rs` | Persistent Horon `0.21.0` `.htt` projection & discovery engine |
+| `daemon/src/integration/handlers/custom_topology.rs` | Custom spatial Horon topology cartridges (`custom_topo_*`) |

@@ -1,0 +1,27 @@
+[package]
+name = "gnode-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Geodineum Constellation ValKey RESP2/RESP3 namespace-translating proxy and shared translation core"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gnode_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gnode-proxy"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+rand = "0.8"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2.1"
+
+[dev-dependencies]
+tempfile = "3"
