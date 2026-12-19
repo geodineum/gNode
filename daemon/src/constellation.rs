@@ -115,6 +115,15 @@ impl Constellation {
         c.query(conn).map_err(GeometricError::Redis)
     }
 
+    fn fcall_ro<T: redis::FromRedisValue>(&self, conn: &mut redis::Connection, f: &str, args: &[&str]) -> Result<T> {
+        let mut c = redis::cmd("FCALL_RO");
+        c.arg(f).arg(1).arg(self.key());
+        for a in args {
+            c.arg(*a);
+        }
+        c.query(conn).map_err(GeometricError::Redis)
+    }
+
     fn fcall_leased<T: redis::FromRedisValue>(&self, conn: &mut redis::Connection, f: &str, args: &[&str]) -> Result<T> {
         let mut c = redis::cmd("FCALL");
         c.arg(f).arg(2).arg(self.key()).arg(self.lease_key());
@@ -248,8 +257,215 @@ impl Constellation {
     }
 
     pub fn verify(&self, conn: &mut redis::Connection) -> Result<String> {
-        self.fcall(conn, "GNODE_TOPO_VERIFY", &[])
+        self.fcall_ro(conn, "GNODE_TOPO_VERIFY", &[])
     }
+
+    pub fn add_edge(&self, conn: &mut redis::Connection, from: &str, to: &str, metadata: &serde_json::Value) -> Result<EdgeWriteReply> {
+        let meta = if metadata.is_object() { metadata.to_string() } else { "{}".to_string() };
+        let reply: String = self.fcall(conn, "GNODE_TOPO_ADD_EDGE", &[from, to, &meta])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn remove_edge(&self, conn: &mut redis::Connection, from: &str, to: &str) -> Result<EdgeWriteReply> {
+        let reply: String = self.fcall(conn, "GNODE_TOPO_REMOVE_EDGE", &[from, to])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn get_edges(&self, conn: &mut redis::Connection, id: &str, direction: &str) -> Result<EntityEdges> {
+        let reply: String = self.fcall_ro(conn, "GNODE_TOPO_GET_EDGES", &[id, direction])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn deps(&self, conn: &mut redis::Connection, id: &str, max_depth: Option<u32>, kind: Option<&str>) -> Result<DepWalkResult> {
+        let depth_s = max_depth.map(|d| d.to_string()).unwrap_or_default();
+        let kind_s = kind.unwrap_or_default();
+        let reply: String = self.fcall_ro(conn, "GNODE_TOPO_DEPS", &[id, &depth_s, kind_s])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn dependents(&self, conn: &mut redis::Connection, id: &str, max_depth: Option<u32>, kind: Option<&str>) -> Result<DepWalkResult> {
+        let depth_s = max_depth.map(|d| d.to_string()).unwrap_or_default();
+        let kind_s = kind.unwrap_or_default();
+        let reply: String = self.fcall_ro(conn, "GNODE_TOPO_DEPENDENTS", &[id, &depth_s, kind_s])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn blast_radius(&self, conn: &mut redis::Connection, id: &str, max_depth: Option<u32>, include_placements: Option<bool>) -> Result<BlastRadiusResult> {
+        let depth_s = max_depth.map(|d| d.to_string()).unwrap_or_default();
+        let inc_s = include_placements.map(|b| if b { "true" } else { "false" }).unwrap_or_default();
+        let reply: String = self.fcall_ro(conn, "GNODE_TOPO_BLAST_RADIUS", &[id, &depth_s, inc_s])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn cycle_check(&self, conn: &mut redis::Connection, pair: Option<(&str, &str)>) -> Result<CycleCheckResult> {
+        let reply: String = match pair {
+            Some((from, to)) => self.fcall_ro(conn, "GNODE_TOPO_CYCLE_CHECK", &[from, to])?,
+            None => self.fcall_ro(conn, "GNODE_TOPO_CYCLE_CHECK", &[])?,
+        };
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+
+    pub fn unmet_requires(&self, conn: &mut redis::Connection, id: Option<&str>, now_ms: Option<u64>) -> Result<UnmetRequiresResult> {
+        let id_s = id.unwrap_or_default();
+        let now_s = now_ms.map(|t| t.to_string()).unwrap_or_default();
+        let reply: String = self.fcall_ro(conn, "GNODE_TOPO_UNMET_REQUIRES", &[id_s, &now_s])?;
+        serde_json::from_str(&reply).map_err(GeometricError::Json)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeWriteReply {
+    pub ok: bool,
+    #[serde(alias = "f")]
+    pub from: String,
+    #[serde(alias = "t")]
+    pub to: String,
+    #[serde(default, alias = "upd")]
+    pub updated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityEdges {
+    #[serde(alias = "eid")]
+    pub id: String,
+    #[serde(alias = "dir")]
+    pub direction: String,
+    #[serde(default, rename = "out")]
+    pub outgoing: BTreeMap<String, serde_json::Value>,
+    #[serde(default, alias = "ocnt")]
+    pub outgoing_count: usize,
+    #[serde(default, rename = "in")]
+    pub incoming: BTreeMap<String, serde_json::Value>,
+    #[serde(default, alias = "icnt")]
+    pub incoming_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepNode {
+    pub id: String,
+    pub sh: String,
+    pub ly: u64,
+    pub env: String,
+    pub depth: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepEdge {
+    pub from: String,
+    pub to: String,
+    pub depth: u32,
+    #[serde(default)]
+    pub meta: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepWalkResult {
+    pub ok: bool,
+    pub root: String,
+    pub max_depth: u32,
+    pub count: usize,
+    #[serde(default)]
+    pub direct: Vec<DepNode>,
+    #[serde(default)]
+    pub transitive: Vec<DepNode>,
+    #[serde(default)]
+    pub by_depth: BTreeMap<String, Vec<DepNode>>,
+    #[serde(default)]
+    pub edges: Vec<DepEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AffectedPlacement {
+    pub id: String,
+    pub sh: String,
+    pub of: String,
+    pub on: String,
+    pub env: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AffectedService {
+    pub id: String,
+    pub impact: String,
+    pub remaining_placements: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastRadiusResult {
+    pub ok: bool,
+    pub root: String,
+    pub root_shape: String,
+    #[serde(default)]
+    pub direct_dependents: Vec<DepNode>,
+    #[serde(default)]
+    pub transitive_dependents: Vec<DepNode>,
+    #[serde(default)]
+    pub affected_placements: Vec<AffectedPlacement>,
+    #[serde(default)]
+    pub affected_services: Vec<AffectedService>,
+    pub total_impacted: usize,
+    #[serde(default)]
+    pub by_depth: BTreeMap<String, Vec<DepNode>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CycleCheckResult {
+    pub ok: bool,
+    pub mode: String,
+    pub acyclic: bool,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub valid_phi: Option<bool>,
+    #[serde(default)]
+    pub would_cycle: Option<bool>,
+    #[serde(default)]
+    pub path: Vec<String>,
+    #[serde(default)]
+    pub phi_from: Option<[f64; 2]>,
+    #[serde(default)]
+    pub phi_to: Option<[f64; 2]>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub entity_count: Option<usize>,
+    #[serde(default)]
+    pub edge_count: Option<usize>,
+    #[serde(default)]
+    pub load_order: Vec<String>,
+    #[serde(default)]
+    pub levels: Vec<Vec<String>>,
+    #[serde(default)]
+    pub cycle_nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeReachViolation {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    #[serde(default)]
+    pub missing_labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingDependsOn {
+    pub from: String,
+    pub target: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnmetRequiresResult {
+    pub ok: bool,
+    pub scope: String,
+    pub ok_all: bool,
+    #[serde(default)]
+    pub edge_reach_violations: Vec<EdgeReachViolation>,
+    #[serde(default)]
+    pub missing_depends_on: Vec<MissingDependsOn>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

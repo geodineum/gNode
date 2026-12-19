@@ -9,6 +9,16 @@
 #   sudo geodineum topology load [id]          what the sampler measured: band, coordinate,
 #                                              and how old the reading is (shapes with a load slot)
 #   sudo geodineum topology verify             the library's own invariant check
+#   sudo geodineum topology deps <id> [max_depth] [kind]
+#                                              outgoing transitive dependency BFS
+#   sudo geodineum topology dependents <id> [max_depth] [kind]
+#                                              incoming reverse-dependency BFS
+#   sudo geodineum topology blast-radius <id> [max_depth] [include_placements]
+#                                              reverse BFS + placement fan-out (down/degraded/dependent)
+#   sudo geodineum topology cycle-check [from to]
+#                                              pair phi+cycle check, or whole-graph Kahn load order
+#   sudo geodineum topology unmet-requires [id] [now_ms]
+#                                              edge REACH violations & unmaterialized m.depends_on
 #
 # The constellation is the one this node serves (cli/constellation.sh). Reads the
 # admin credential (root-readable) → requires_sudo. Read-only.
@@ -90,6 +100,26 @@ case "$sub" in
     verify)
         vc FCALL_RO GNODE_TOPO_VERIFY 1 "$TK"
         ;;
+    deps)
+        if [[ $# -lt 1 ]]; then echo "usage: geodineum topology deps <id> [max_depth] [kind]" >&2; exit 2; fi
+        vc FCALL_RO GNODE_TOPO_DEPS 1 "$TK" "$@"
+        ;;
+    dependents)
+        if [[ $# -lt 1 ]]; then echo "usage: geodineum topology dependents <id> [max_depth] [kind]" >&2; exit 2; fi
+        vc FCALL_RO GNODE_TOPO_DEPENDENTS 1 "$TK" "$@"
+        ;;
+    blast-radius|blast_radius)
+        if [[ $# -lt 1 ]]; then echo "usage: geodineum topology blast-radius <id> [max_depth] [include_placements]" >&2; exit 2; fi
+        vc FCALL_RO GNODE_TOPO_BLAST_RADIUS 1 "$TK" "$@"
+        ;;
+    cycle-check|cycle_check)
+        if [[ $# -eq 1 || $# -gt 2 ]]; then echo "usage: geodineum topology cycle-check [from to]" >&2; exit 2; fi
+        vc FCALL_RO GNODE_TOPO_CYCLE_CHECK 1 "$TK" "$@"
+        ;;
+    unmet-requires|unmet_requires)
+        if [[ $# -gt 2 ]]; then echo "usage: geodineum topology unmet-requires [id] [now_ms]" >&2; exit 2; fi
+        vc FCALL_RO GNODE_TOPO_UNMET_REQUIRES 1 "$TK" "$@"
+        ;;
     sites)
         vc SMEMBERS gnode:sites:registry
         ;;
@@ -124,11 +154,13 @@ for line in sys.stdin:
         ;;
     help | -h | --help)
         echo "geodineum topology {list | all | show <id> | stats | verify | sites | load [id]}"
+        echo "                   {deps <id> [max_depth] | dependents <id> [max_depth] | blast-radius <id> [max_depth]}"
+        echo "                   {cycle-check [from to] | unmet-requires [id]}"
         echo "                   register {components | service <site> [profile] [--env <dtap>]}"
         echo "                   deregister <id> | deregister --shape <shape> --confirm"
         ;;
     *)
-        echo "usage: geodineum topology {list|all|show <id>|stats|verify|sites|load [id]|register ...|deregister ...}" >&2
+        echo "usage: geodineum topology {list|all|show <id>|stats|verify|sites|load [id]|deps|dependents|blast-radius|cycle-check|unmet-requires|register ...|deregister ...}" >&2
         exit 2
         ;;
 esac

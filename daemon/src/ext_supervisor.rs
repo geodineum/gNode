@@ -12,7 +12,9 @@
 //!    daemon-owned `0700` directory with `0500` permissions (read + exec only),
 //!    re-hashed, and executed ONLY from that immutable staged copy.
 //! 3. **Kernel Resource Ceilings**: Workers launch under `/usr/bin/prlimit`
-//!    (`--as`, `--stack=4194304`, `--cpu`, `--nofile`, `--core=0`) clamped
+//!    (`--as`, `--stack=4194304`, `--nofile`, `--core=0`, plus `--cpu` on
+//!    `oneshot` workers; `persistent` workers rely on per-request `timeout_ms`
+//!    so cumulative CPU never kills healthy long-lived traffic) clamped
 //!    against hard daemon ceilings (`WorkerLimits::clamped`).
 //! 4. **Zero Credential Leakage**: `Command::env_clear()` strips every daemon
 //!    environment variable (`VALKEY_PASSWORD`, `GNODE_REDIS_AUTH`, HMAC keys);
@@ -219,14 +221,16 @@ impl SupervisedExtension {
         let as_bytes = self.limits.max_memory_mb.saturating_mul(1024 * 1024);
         let mut cmd = if Path::new("/usr/bin/prlimit").is_file() {
             let mut c = ProcessCommand::new("/usr/bin/prlimit");
-            c.args([
-                &format!("--as={}", as_bytes),
-                &format!("--stack={}", WORKER_STACK_BYTES),
-                &format!("--cpu={}", self.limits.max_cpu_secs),
-                &format!("--nofile={}", self.limits.max_fds),
-                "--core=0",
-                "--",
-            ]);
+            c.arg(format!("--as={}", as_bytes));
+            c.arg(format!("--stack={}", WORKER_STACK_BYTES));
+            // RLIMIT_CPU is cumulative over the entire process lifetime, so applying
+            // it to persistent workers kills healthy workers after normal traffic.
+            // Persistent workers are bounded per-request by `timeout_ms` instead.
+            if matches!(self.mode, WorkerMode::Oneshot) {
+                c.arg(format!("--cpu={}", self.limits.max_cpu_secs));
+            }
+            c.arg(format!("--nofile={}", self.limits.max_fds));
+            c.args(["--core=0", "--"]);
             c.arg(&self.staged_binary);
             c
         } else {
@@ -510,7 +514,13 @@ impl SupervisedExtension {
                 }
             }
 
-            return self.decode_ipc_response(&line, expected_id);
+            let (res, framing_desync) = self.decode_ipc_response(&line, expected_id);
+            if framing_desync {
+                if let Some(desynced) = guard.take() {
+                    desynced.kill_and_reap();
+                }
+            }
+            return res;
         }
     }
 
@@ -606,7 +616,7 @@ impl SupervisedExtension {
 
         match status {
             Some(st) if st.success() => match out_res {
-                Ok(Some(line)) => self.decode_ipc_response(&line, expected_id),
+                Ok(Some(line)) => self.decode_ipc_response(&line, expected_id).0,
                 Ok(None) => {
                     self.record_fault(false);
                     CommandResult::error(format!(
@@ -629,33 +639,49 @@ impl SupervisedExtension {
         }
     }
 
-    fn decode_ipc_response(&self, line: &str, expected_id: &str) -> CommandResult {
+    /// Decode one NDJSON response frame. Returns `(result, framing_desync)`.
+    /// When `framing_desync` is `true` (malformed JSON, empty `id`, or mismatched `id`),
+    /// persistent callers MUST kill and drop the child process so subsequent requests
+    /// spawn a clean worker pipe.
+    fn decode_ipc_response(&self, line: &str, expected_id: &str) -> (CommandResult, bool) {
         let resp: IpcResponse = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
                 self.record_fault(false);
-                return CommandResult::error(format!(
-                    "extension '{}' returned malformed JSON frame: {}",
-                    self.name, e
-                ));
+                return (
+                    CommandResult::error(format!(
+                        "extension '{}' returned malformed JSON frame: {}",
+                        self.name, e
+                    )),
+                    true,
+                );
             }
         };
-        if !resp.id.is_empty() && !expected_id.is_empty() && resp.id != expected_id {
+        if !expected_id.is_empty() && (resp.id.is_empty() || resp.id != expected_id) {
             self.record_fault(false);
-            return CommandResult::error(format!(
-                "extension '{}' response id mismatch (got {:?}, expected {:?})",
-                self.name, resp.id, expected_id
-            ));
+            return (
+                CommandResult::error(format!(
+                    "extension '{}' response id mismatch (got {:?}, expected {:?})",
+                    self.name, resp.id, expected_id
+                )),
+                true,
+            );
         }
         if resp.status == "ok" {
             self.record_success();
-            CommandResult::success(resp.result.unwrap_or(Value::Null))
+            (
+                CommandResult::success(resp.result.unwrap_or(Value::Null)),
+                false,
+            )
         } else {
             // Logical command error (worker stayed healthy) — does NOT trip crash breaker.
             self.requests_failed.fetch_add(1, Ordering::Relaxed);
-            CommandResult::error(
-                resp.error
-                    .unwrap_or_else(|| format!("extension '{}' returned error", self.name)),
+            (
+                CommandResult::error(
+                    resp.error
+                        .unwrap_or_else(|| format!("extension '{}' returned error", self.name)),
+                ),
+                false,
             )
         }
     }
@@ -1228,4 +1254,188 @@ pub fn handle_supervisor_status(
         ));
     }
     CommandResult::success(global_supervisor().status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_supervised_ext(staged_binary: PathBuf, mode: WorkerMode) -> SupervisedExtension {
+        SupervisedExtension {
+            name: "test_ext".to_string(),
+            version: "2.0.0".to_string(),
+            description: "test".to_string(),
+            staged_binary,
+            sha256_hex: "00".repeat(32),
+            mode,
+            commands: vec!["test_cmd".to_string()],
+            limits: WorkerLimits {
+                max_memory_mb: 128,
+                max_cpu_secs: 5,
+                timeout_ms: 2_000,
+                max_output_bytes: 65_536,
+                max_fds: 16,
+                max_concurrent: 2,
+            },
+            circuit_threshold: 5,
+            circuit_cooldown: Duration::from_secs(1),
+            live: Mutex::new(None),
+            oneshot_slots: (Mutex::new(0), Condvar::new()),
+            circuit: Mutex::new(CircuitState {
+                consecutive_failures: 0,
+                open_until: None,
+            }),
+            requests_total: AtomicU64::new(0),
+            requests_ok: AtomicU64::new(0),
+            requests_failed: AtomicU64::new(0),
+            crashes: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
+        }
+    }
+
+    #[test]
+    fn prlimit_applies_cpu_limit_only_to_oneshot_workers() {
+        if !Path::new("/usr/bin/prlimit").is_file() {
+            return;
+        }
+        let dummy = PathBuf::from("/nonexistent/worker-bin");
+        let oneshot = test_supervised_ext(dummy.clone(), WorkerMode::Oneshot);
+        let persistent = test_supervised_ext(dummy, WorkerMode::Persistent);
+
+        let oneshot_args: Vec<String> = oneshot
+            .build_worker_command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            oneshot_args.iter().any(|a| a == "--cpu=5"),
+            "oneshot worker must enforce --cpu=5, got: {:?}",
+            oneshot_args
+        );
+        assert!(oneshot_args.iter().any(|a| a.starts_with("--as=")));
+
+        let persistent_args: Vec<String> = persistent
+            .build_worker_command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !persistent_args.iter().any(|a| a.starts_with("--cpu=")),
+            "persistent worker must NOT enforce cumulative RLIMIT_CPU, got: {:?}",
+            persistent_args
+        );
+        assert!(persistent_args.iter().any(|a| a.starts_with("--as=")));
+        assert!(persistent_args.iter().any(|a| a == "--core=0"));
+    }
+
+    #[test]
+    fn decode_ipc_response_rejects_empty_and_mismatched_id_as_framing_desync() {
+        let ext = test_supervised_ext(PathBuf::from("/nonexistent/worker"), WorkerMode::Persistent);
+
+        // Empty id must NOT bypass expected_id check
+        let (res, desync) =
+            ext.decode_ipc_response(r#"{"id":"","status":"ok","result":{"v":1}}"#, "req-42");
+        assert_ne!(res.status, "ok");
+        assert!(desync, "empty id response must flag framing desync");
+        assert!(res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("response id mismatch"));
+
+        // Omitted id defaults to "" and must also flag framing desync
+        let (res, desync) =
+            ext.decode_ipc_response(r#"{"status":"ok","result":{"v":1}}"#, "req-42");
+        assert_ne!(res.status, "ok");
+        assert!(desync, "omitted id response must flag framing desync");
+
+        // Mismatched id must flag framing desync
+        let (res, desync) =
+            ext.decode_ipc_response(r#"{"id":"req-99","status":"ok","result":{}}"#, "req-42");
+        assert_ne!(res.status, "ok");
+        assert!(desync, "mismatched id response must flag framing desync");
+
+        // Malformed JSON must flag framing desync
+        let (res, desync) = ext.decode_ipc_response("not-valid-json", "req-42");
+        assert_ne!(res.status, "ok");
+        assert!(desync, "malformed JSON must flag framing desync");
+        assert_eq!(ext.crashes.load(Ordering::Relaxed), 4);
+
+        // Matching id + logical error stays healthy (not a framing desync, not a crash)
+        let (res, desync) = ext.decode_ipc_response(
+            r#"{"id":"req-42","status":"error","error":"bad input"}"#,
+            "req-42",
+        );
+        assert_ne!(res.status, "ok");
+        assert!(!desync);
+        assert_eq!(ext.crashes.load(Ordering::Relaxed), 4);
+
+        // Matching id + ok succeeds
+        let (res, desync) =
+            ext.decode_ipc_response(r#"{"id":"req-42","status":"ok","result":{"ok":true}}"#, "req-42");
+        assert_eq!(res.status, "ok");
+        assert!(!desync);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_worker_is_killed_and_respawned_on_empty_id_desync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempfile::tempdir().unwrap();
+        let script = td.path().join("mock_desync_worker.sh");
+        // Emits matching id + PID for normal commands, empty id for "bad_id" command.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *\"bad_id\"*)\n\
+                   printf '{\"id\":\"\",\"status\":\"ok\",\"result\":{\"pid\":%s}}\\n' \"$$\"\n\
+                   ;;\n\
+                 *)\n\
+                   id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+                   printf '{\"id\":\"%s\",\"status\":\"ok\",\"result\":{\"pid\":%s}}\\n' \"$id\" \"$$\"\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ext = test_supervised_ext(script, WorkerMode::Persistent);
+        let make_cmd = |id: &str, cmd: &str| Command {
+            id: id.to_string(),
+            command: cmd.to_string(),
+            parameters: json!({}),
+            site_id: "s".to_string(),
+            node_id: "n".to_string(),
+            timestamp: 0.0,
+        };
+
+        // 1. Healthy call establishes pid1
+        let r1 = ext.execute(&make_cmd("id-1", "good"), "s", None);
+        assert_eq!(r1.status, "ok", "r1 failed: {:?}", r1.error);
+        let pid1 = r1.result.unwrap()["pid"].as_u64().unwrap();
+
+        // 2. Worker replies with empty id -> rejected AND persistent child killed
+        let r2 = ext.execute(&make_cmd("id-2", "bad_id"), "s", None);
+        assert_ne!(r2.status, "ok", "empty-id frame must be refused");
+        assert!(r2
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("response id mismatch"));
+        assert!(
+            ext.live.lock().unwrap().is_none(),
+            "desynced persistent child must be dropped immediately"
+        );
+
+        // 3. Next healthy call spawns a fresh worker with a new PID
+        let r3 = ext.execute(&make_cmd("id-3", "good"), "s", None);
+        assert_eq!(r3.status, "ok", "r3 failed: {:?}", r3.error);
+        let pid2 = r3.result.unwrap()["pid"].as_u64().unwrap();
+        assert_ne!(pid1, pid2, "respawned worker must have a fresh PID");
+    }
 }

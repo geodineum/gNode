@@ -68,6 +68,27 @@ check "daemon manifest with keyspace_scan: true" "$(acl_client_scan "$W/scanner.
 check "site manifest without the flag keeps SCAN" "$(acl_client_scan "$W/svc.yaml" site)" +scan
 check "site manifest with keyspace_scan: false" "$(acl_client_scan "$W/quiet.yaml" site)" -scan
 check "unreadable manifest, no shape" "$(acl_client_scan "$W/missing.yaml")" -scan
+# Fallback without yq on PATH: `keyspace_scan: false` on a site must NEVER fall through to +scan
+mkdir -p "$W/no-yq-bin"
+ln -sf "$(command -v grep)" "$W/no-yq-bin/grep"
+ln -sf "$(command -v sed)" "$W/no-yq-bin/sed"
+printf '# keyspace_scan: true\nconsumes: []\nproduces: ["{svc}:*"]\n' > "$W/commented.yaml"
+check "no-yq: site manifest with keyspace_scan: false" "$(PATH="$W/no-yq-bin" acl_client_scan "$W/quiet.yaml" site)" -scan
+check "no-yq: daemon manifest with keyspace_scan: true" "$(PATH="$W/no-yq-bin" acl_client_scan "$W/scanner.yaml" daemon)" +scan
+check "no-yq: site manifest without flag keeps +scan" "$(PATH="$W/no-yq-bin" acl_client_scan "$W/svc.yaml" site)" +scan
+check "no-yq: daemon manifest without flag gets -scan" "$(PATH="$W/no-yq-bin" acl_client_scan "$W/svc.yaml" daemon)" -scan
+check "no-yq: commented keyspace_scan ignored on daemon" "$(PATH="$W/no-yq-bin" acl_client_scan "$W/commented.yaml" daemon)" -scan
+
+# Verify onboard-service.sh --regrant resets commands with nocommands (strips stale +scan/+keys)
+check "onboard-service.sh --regrant resets commands via nocommands" \
+    "$(awk '/REGRANT.*==.*"true"/,/elif/' "$TREE/scripts/onboard-service.sh" | grep -c 'valkey_admin_cli ACL SETUSER.*nocommands.*ACL_CLIENT_COMMANDS')" 1
+vk ACL SETUSER gnode_client_legacy on '>pw' clearselectors resetkeys '~legacy:*' '~{legacy}:*' resetchannels '&*' nocommands "${ACL_CLIENT_COMMANDS[@]}" +scan +keys +flushall >/dev/null
+check "legacy user initially holds +keys/+scan" "$(verdict "$(as gnode_client_legacy KEYS '*')")/$(verdict "$(as gnode_client_legacy SCAN 0)")" OK/OK
+vk ACL SETUSER gnode_client_legacy nocommands "${ACL_CLIENT_COMMANDS[@]}" "$(acl_client_scan "$W/svc.yaml" daemon)" >/dev/null
+check "regrant nocommands strips stale +keys" "$(verdict "$(as gnode_client_legacy KEYS '*')")" NOPERM
+check "regrant nocommands strips stale +scan" "$(verdict "$(as gnode_client_legacy SCAN 0)")" NOPERM
+check "regrant nocommands strips stale +flushall" "$(verdict "$(as gnode_client_legacy FLUSHALL)")" NOPERM
+check "regrant keeps normal commands (PING)" "$(as gnode_client_legacy PING)" PONG
 for id in svc scanner; do
     vk ACL SETUSER "gnode_client_$id" on '>pw' clearselectors resetkeys "~$id:*" "~{$id}:*" \
         "~{geodineum}:gnode:heartbeat:*:$id:*" '%R~{geodineum}:gnode:*' resetchannels '&*' >/dev/null

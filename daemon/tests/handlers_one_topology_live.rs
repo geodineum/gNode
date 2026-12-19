@@ -373,3 +373,138 @@ fn custom_spatial_topologies_live_valkey_lifecycle_and_pq_checkpoint() {
         None => std::env::remove_var("GNODE_HORON_DIR"),
     }
 }
+
+#[tokio::test]
+#[ignore]
+async fn dependency_reasoning_handlers_and_tenant_guard_work_sync_and_async() {
+    use gnode::daemon::Command;
+    use gnode::integration::tenant_guard;
+
+    let Some((client, c)) = setup() else { return };
+    let mut conn = client.get_connection().unwrap();
+    let mut aconn = client.get_multiplexed_async_connection().await.unwrap();
+
+    // Add a second node so we can verify degraded vs down in blast_radius
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let s = TopologySchema::load(&root.join("config/topology_schema.yaml")).unwrap();
+    c.register(&mut conn, &encode(&s, &Declared::new("node-beta", "1", "global").word("node_role", "full_node")).unwrap()).unwrap();
+
+    // Register component gCore, daemons gflow & geodine, and sites nierto_com & other_site
+    assert_eq!(h::register(&mut conn, "geodineum", json!({
+        "id": "gCore", "shape": "component", "environment": "global",
+        "axes": { "protocol": ["library"], "implementation_language": "php" },
+        "requires": ["infra"]
+    })).status, "ok");
+    assert_eq!(h::register(&mut conn, "geodineum", json!({
+        "id": "gflow", "shape": "daemon", "environment": "production",
+        "axes": { "protocol": ["gnode_stream"], "domain": ["workflow"], "fundamentality": 0.3 },
+        "on": "node-alpha", "holds": ["infra"]
+    })).status, "ok");
+    // Place gflow on node-beta too so draining node-alpha degrades gflow instead of taking it down
+    let pl_beta = gnode::constellation::Placement {
+        of: "gflow".into(), on: "node-beta".into(), env: "production".into(),
+        heartbeat: "gflow".into(), heartbeat_env: None, weight: 1,
+    };
+    let pl_beta_enc = encode(&s, &Declared::new(&pl_beta.id(), "4.2", "production")).unwrap();
+    c.place(&mut conn, &pl_beta, &pl_beta_enc).unwrap();
+
+    assert_eq!(h::register(&mut conn, "geodineum", json!({
+        "id": "geodine", "shape": "daemon", "environment": "production",
+        "axes": { "protocol": ["gnode_stream"], "domain": ["ml_inference"], "fundamentality": 0.5 },
+        "on": "node-alpha"
+    })).status, "ok");
+    assert_eq!(h::register(&mut conn, "geodineum", json!({
+        "id": "nierto_com", "shape": "site", "environment": "production",
+        "axes": { "protocol": ["http_rest"] },
+        "metadata": { "depends_on": ["geodine", "missing_dep"] }
+    })).status, "ok");
+    assert_eq!(h::register(&mut conn, "geodineum", json!({
+        "id": "other_site", "shape": "site", "environment": "production",
+        "axes": { "protocol": ["http_rest"] }
+    })).status, "ok");
+
+    // Edges: nierto_com -> geodine -> gflow -> gCore, and other_site -> gCore
+    for (f, t) in [("nierto_com", "geodine"), ("geodine", "gflow"), ("gflow", "gCore"), ("other_site", "gCore")] {
+        assert_eq!(h::edge_add(&mut conn, "geodineum", json!({ "from": f, "to": t })).status, "ok");
+    }
+
+    // 1. Operator sync & async: topology_deps
+    let d_sync = h::topology_deps(&mut conn, "geodineum", json!({ "id": "nierto_com" }));
+    assert_eq!(d_sync.status, "ok", "{:?}", d_sync.error);
+    let d_async = h::topology_deps_async(&mut aconn, "geodineum", json!({ "id": "nierto_com" })).await;
+    assert_eq!(d_async.status, "ok", "{:?}", d_async.error);
+    assert_eq!(d_sync.result, d_async.result);
+    assert_eq!(d_sync.result.as_ref().unwrap()["count"], 3);
+
+    // 2. Operator sync & async: topology_dependents
+    let dep_sync = h::topology_dependents(&mut conn, "geodineum", json!({ "id": "gCore" }));
+    let dep_async = h::topology_dependents_async(&mut aconn, "geodineum", json!({ "id": "gCore" })).await;
+    assert_eq!(dep_sync.status, "ok");
+    assert_eq!(dep_sync.result, dep_async.result);
+    assert_eq!(dep_sync.result.as_ref().unwrap()["count"], 4);
+
+    // 3. Operator sync & async: topology_blast_radius on node-alpha
+    let br_sync = h::topology_blast_radius(&mut conn, "geodineum", json!({ "id": "node-alpha" }));
+    let br_async = h::topology_blast_radius_async(&mut aconn, "geodineum", json!({ "id": "node-alpha" })).await;
+    assert_eq!(br_sync.status, "ok", "{:?}", br_sync.error);
+    assert_eq!(br_sync.result, br_async.result);
+    let br_val = br_sync.result.unwrap();
+    let svcs = br_val["affected_services"].as_array().unwrap();
+    assert!(svcs.iter().any(|x| x["id"] == "geodine" && x["impact"] == "down" && x["remaining_placements"] == 0));
+    assert!(svcs.iter().any(|x| x["id"] == "gflow" && x["impact"] == "degraded" && x["remaining_placements"] == 1));
+    assert!(svcs.iter().any(|x| x["id"] == "nierto_com" && x["impact"] == "dependent"));
+
+    // 4. Operator sync & async: topology_cycle_check (graph + pair)
+    let cc_graph = h::topology_cycle_check_async(&mut aconn, "geodineum", json!({})).await;
+    assert_eq!(cc_graph.status, "ok", "{:?}", cc_graph.error);
+    let cc_v = cc_graph.result.unwrap();
+    assert_eq!(cc_v["mode"], "graph");
+    assert_eq!(cc_v["acyclic"], true);
+    let cc_pair = h::topology_cycle_check(&mut conn, "geodineum", json!({ "from": "gCore", "to": "nierto_com" }));
+    assert_eq!(cc_pair.result.unwrap()["would_cycle"], true);
+
+    // 5. Operator sync & async: topology_unmet_requires (constellation)
+    let ur = h::topology_unmet_requires_async(&mut aconn, "geodineum", json!({})).await;
+    assert_eq!(ur.status, "ok", "{:?}", ur.error);
+    let ur_v = ur.result.unwrap();
+    assert_eq!(ur_v["ok_all"], false);
+    // other_site -> gCore misses label "infra"; nierto_com m.depends_on misses "missing_dep"
+    assert!(ur_v["edge_reach_violations"].as_array().unwrap().iter().any(|v| v["from"] == "other_site" && v["to"] == "gCore" && v["reason"] == "label:infra"));
+    assert!(ur_v["missing_depends_on"].as_array().unwrap().iter().any(|m| m["from"] == "nierto_com" && m["target"] == "missing_dep" && m["reason"] == "missing_entity"));
+
+    // 6. Tenant isolation: nierto_com allowed on self, refused on whole-graph / blast-radius / other tenants
+    assert_eq!(h::topology_deps(&mut conn, "nierto_com", json!({ "id": "nierto_com" })).status, "ok");
+    assert_eq!(h::topology_dependents(&mut conn, "nierto_com", json!({ "id": "nierto_com" })).status, "ok");
+    assert_eq!(h::topology_cycle_check(&mut conn, "nierto_com", json!({ "from": "nierto_com", "to": "gCore" })).status, "ok");
+    assert_eq!(h::topology_unmet_requires(&mut conn, "nierto_com", json!({ "id": "nierto_com" })).status, "ok");
+
+    assert_eq!(h::topology_deps(&mut conn, "nierto_com", json!({ "id": "other_site" })).status, "error");
+    assert_eq!(h::topology_dependents(&mut conn, "nierto_com", json!({ "id": "gCore" })).status, "error");
+    assert_eq!(h::topology_blast_radius(&mut conn, "nierto_com", json!({ "id": "node-alpha" })).status, "error");
+    assert_eq!(h::topology_cycle_check(&mut conn, "nierto_com", json!({})).status, "error");
+    assert_eq!(h::topology_unmet_requires(&mut conn, "nierto_com", json!({})).status, "error");
+
+    // Verify tenant_guard::apply also refuses at stream boundary
+    for (cmd_name, params) in [
+        ("topology_blast_radius", json!({ "id": "node-alpha" })),
+        ("topology_cycle_check", json!({})),
+        ("topology_unmet_requires", json!({})),
+        ("topology_deps", json!({ "id": "other_site" })),
+        ("topology_dependents", json!({ "id": "gCore" })),
+    ] {
+        let mut cmd = Command {
+            id: "tg1".into(),
+            command: cmd_name.into(),
+            parameters: params,
+            site_id: "geodineum".into(), // spoofed site_id overwritten by stream tag
+            node_id: "node-alpha".into(),
+            timestamp: 1.0,
+        };
+        assert!(
+            tenant_guard::apply("{nierto_com}:gnode:unified:production", &mut cmd).is_some(),
+            "tenant_guard must refuse {cmd_name} for tenant stream"
+        );
+    }
+
+    assert_eq!(c.verify(&mut conn).unwrap(), "OK");
+}

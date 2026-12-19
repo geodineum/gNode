@@ -11,6 +11,8 @@
 //! run the same plan.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::OnceLock;
 
 use log::warn;
@@ -148,6 +150,13 @@ pub fn plan_register(schema: &TopologySchema, p: &RegisterParams) -> Result<Regi
 
 fn fcall(tk: &str, f: &str, args: &[&str]) -> redis::Cmd {
     let mut c = redis::cmd("FCALL");
+    c.arg(f).arg(1).arg(tk);
+    for a in args { c.arg(*a); }
+    c
+}
+
+fn fcall_ro(tk: &str, f: &str, args: &[&str]) -> redis::Cmd {
+    let mut c = redis::cmd("FCALL_RO");
     c.arg(f).arg(1).arg(tk);
     for a in args { c.arg(*a); }
     c
@@ -614,8 +623,304 @@ pub fn edge_validate(conn: &mut redis::Connection, _site_id: &str, params: Value
     validate_edge(conn, &c, &p.from, &p.to)
 }
 
+// ============================================================================
+// Dependency reasoning verbs (R-14-TOPO-DEPS): read-only FCALL_RO on the one topology.
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DepsParams {
+    pub id: String,
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub constellation: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BlastRadiusParams {
+    pub id: String,
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    #[serde(default)]
+    pub include_placements: Option<bool>,
+    #[serde(default)]
+    pub constellation: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CycleCheckParams {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub constellation: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UnmetRequiresParams {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub now_ms: Option<u64>,
+    #[serde(default)]
+    pub constellation: Option<String>,
+}
+
+fn resolve_reasoning_constellation(
+    conn: &mut redis::Connection,
+    constellation: Option<&str>,
+    entity_hint: &str,
+    site_id: &str,
+) -> Result<Constellation, String> {
+    if let Some(name) = constellation.filter(|s| !s.is_empty()) {
+        if !super::introspection::is_operator_caller(site_id) {
+            return Err(format!("{} may not query constellation {:?}", site_id, name));
+        }
+        return crate::constellation::served()
+            .into_iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| format!("constellation {} is not served by this daemon", name));
+    }
+    let hint = if !entity_hint.is_empty() { entity_hint } else { site_id };
+    Ok(crate::constellation::for_entity(conn, hint))
+}
+
+async fn resolve_reasoning_constellation_async(
+    conn: &mut AsyncConnection,
+    constellation: Option<&str>,
+    entity_hint: &str,
+    site_id: &str,
+) -> Result<Constellation, String> {
+    if let Some(name) = constellation.filter(|s| !s.is_empty()) {
+        if !super::introspection::is_operator_caller(site_id) {
+            return Err(format!("{} may not query constellation {:?}", site_id, name));
+        }
+        return crate::constellation::served()
+            .into_iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| format!("constellation {} is not served by this daemon", name));
+    }
+    let hint = if !entity_hint.is_empty() { entity_hint } else { site_id };
+    Ok(crate::constellation::for_entity_async(conn, hint).await)
+}
+
+fn json_fcall_reply(verb: &str, r: redis::RedisResult<String>) -> CommandResult {
+    match r {
+        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => CommandResult::success(v),
+            Err(e) => CommandResult::error(format!("{} returned malformed JSON: {}", verb, e)),
+        },
+        Err(e) => CommandResult::error(format!("{} failed: {}", verb, e)),
+    }
+}
+
+fn plan_deps_walk(site_id: &str, verb: &str, params: Value) -> Result<(DepsParams, String, String), String> {
+    let p: DepsParams = serde_json::from_value(params).map_err(|e| format!("Invalid parameters: {}", e))?;
+    if p.id.is_empty() {
+        return Err("id cannot be empty".to_string());
+    }
+    if !super::introspection::is_operator_caller(site_id) && p.id != site_id {
+        return Err(format!("{} may run {} only for itself, not {:?}", site_id, verb, p.id));
+    }
+    let depth_s = p.max_depth.map(|d| d.to_string()).unwrap_or_default();
+    let kind_s = p.kind.clone().unwrap_or_default();
+    Ok((p, depth_s, kind_s))
+}
+
+pub fn topology_deps(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, kind_s) = match plan_deps_walk(site_id, "topology_deps", params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation(conn, p.constellation.as_deref(), &p.id, site_id) {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_DEPS", &[&p.id, &depth_s, &kind_s]).query(conn);
+    json_fcall_reply("topology_deps", r)
+}
+
+pub async fn topology_deps_async(conn: &mut AsyncConnection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, kind_s) = match plan_deps_walk(site_id, "topology_deps", params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation_async(conn, p.constellation.as_deref(), &p.id, site_id).await {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_DEPS", &[&p.id, &depth_s, &kind_s]).query_async(conn).await;
+    json_fcall_reply("topology_deps", r)
+}
+
+pub fn topology_dependents(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, kind_s) = match plan_deps_walk(site_id, "topology_dependents", params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation(conn, p.constellation.as_deref(), &p.id, site_id) {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_DEPENDENTS", &[&p.id, &depth_s, &kind_s]).query(conn);
+    json_fcall_reply("topology_dependents", r)
+}
+
+pub async fn topology_dependents_async(conn: &mut AsyncConnection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, kind_s) = match plan_deps_walk(site_id, "topology_dependents", params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation_async(conn, p.constellation.as_deref(), &p.id, site_id).await {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_DEPENDENTS", &[&p.id, &depth_s, &kind_s]).query_async(conn).await;
+    json_fcall_reply("topology_dependents", r)
+}
+
+fn plan_blast_radius(site_id: &str, params: Value) -> Result<(BlastRadiusParams, String, String), String> {
+    if !super::introspection::is_operator_caller(site_id) {
+        return Err(format!("{} may not run topology_blast_radius: blast-radius analysis belongs to the operator", site_id));
+    }
+    let p: BlastRadiusParams = serde_json::from_value(params).map_err(|e| format!("Invalid parameters: {}", e))?;
+    if p.id.is_empty() {
+        return Err("id cannot be empty".to_string());
+    }
+    let depth_s = p.max_depth.map(|d| d.to_string()).unwrap_or_default();
+    let inc_s = p.include_placements.map(|b| if b { "true" } else { "false" }.to_string()).unwrap_or_default();
+    Ok((p, depth_s, inc_s))
+}
+
+pub fn topology_blast_radius(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, inc_s) = match plan_blast_radius(site_id, params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation(conn, p.constellation.as_deref(), &p.id, site_id) {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_BLAST_RADIUS", &[&p.id, &depth_s, &inc_s]).query(conn);
+    json_fcall_reply("topology_blast_radius", r)
+}
+
+pub async fn topology_blast_radius_async(conn: &mut AsyncConnection, site_id: &str, params: Value) -> CommandResult {
+    let (p, depth_s, inc_s) = match plan_blast_radius(site_id, params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation_async(conn, p.constellation.as_deref(), &p.id, site_id).await {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_BLAST_RADIUS", &[&p.id, &depth_s, &inc_s]).query_async(conn).await;
+    json_fcall_reply("topology_blast_radius", r)
+}
+
+fn plan_cycle_check(site_id: &str, params: Value) -> Result<CycleCheckParams, String> {
+    let p: CycleCheckParams = serde_json::from_value(params).map_err(|e| format!("Invalid parameters: {}", e))?;
+    let from = p.from.as_deref().filter(|s| !s.is_empty());
+    let to = p.to.as_deref().filter(|s| !s.is_empty());
+    if from.is_some() != to.is_some() {
+        return Err("provide both `from` and `to` for pair mode, or omit both for whole-graph mode".to_string());
+    }
+    let is_op = super::introspection::is_operator_caller(site_id);
+    match from {
+        None if !is_op => {
+            return Err(format!("{} may not run whole-graph topology_cycle_check: estate load ordering belongs to the operator", site_id));
+        }
+        Some(f) if !is_op && f != site_id => {
+            return Err(format!("{} may cycle-check only its own edges, not those of {:?}", site_id, f));
+        }
+        _ => {}
+    }
+    Ok(p)
+}
+
+pub fn topology_cycle_check(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
+    let p = match plan_cycle_check(site_id, params) {
+        Ok(p) => p,
+        Err(e) => return CommandResult::error(e),
+    };
+    let hint = p.from.as_deref().unwrap_or("");
+    let c = match resolve_reasoning_constellation(conn, p.constellation.as_deref(), hint, site_id) {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = match (p.from.as_deref().filter(|s| !s.is_empty()), p.to.as_deref().filter(|s| !s.is_empty())) {
+        (Some(f), Some(t)) => fcall_ro(&c.key(), "GNODE_TOPO_CYCLE_CHECK", &[f, t]).query(conn),
+        _ => fcall_ro(&c.key(), "GNODE_TOPO_CYCLE_CHECK", &[]).query(conn),
+    };
+    json_fcall_reply("topology_cycle_check", r)
+}
+
+pub async fn topology_cycle_check_async(conn: &mut AsyncConnection, site_id: &str, params: Value) -> CommandResult {
+    let p = match plan_cycle_check(site_id, params) {
+        Ok(p) => p,
+        Err(e) => return CommandResult::error(e),
+    };
+    let hint = p.from.as_deref().unwrap_or("");
+    let c = match resolve_reasoning_constellation_async(conn, p.constellation.as_deref(), hint, site_id).await {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = match (p.from.as_deref().filter(|s| !s.is_empty()), p.to.as_deref().filter(|s| !s.is_empty())) {
+        (Some(f), Some(t)) => fcall_ro(&c.key(), "GNODE_TOPO_CYCLE_CHECK", &[f, t]).query_async(conn).await,
+        _ => fcall_ro(&c.key(), "GNODE_TOPO_CYCLE_CHECK", &[]).query_async(conn).await,
+    };
+    json_fcall_reply("topology_cycle_check", r)
+}
+
+fn plan_unmet_requires(site_id: &str, params: Value) -> Result<(UnmetRequiresParams, String, String), String> {
+    let p: UnmetRequiresParams = serde_json::from_value(params).map_err(|e| format!("Invalid parameters: {}", e))?;
+    let id = p.id.as_deref().filter(|s| !s.is_empty());
+    let is_op = super::introspection::is_operator_caller(site_id);
+    match id {
+        None if !is_op => {
+            return Err(format!("{} may not run whole-constellation topology_unmet_requires: estate audit belongs to the operator", site_id));
+        }
+        Some(target) if !is_op && target != site_id => {
+            return Err(format!("{} may inspect unmet_requires only for itself, not {:?}", site_id, target));
+        }
+        _ => {}
+    }
+    let id_s = id.unwrap_or("").to_string();
+    let now_s = p.now_ms.map(|t| t.to_string()).unwrap_or_default();
+    Ok((p, id_s, now_s))
+}
+
+pub fn topology_unmet_requires(conn: &mut redis::Connection, site_id: &str, params: Value) -> CommandResult {
+    let (p, id_s, now_s) = match plan_unmet_requires(site_id, params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation(conn, p.constellation.as_deref(), &id_s, site_id) {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_UNMET_REQUIRES", &[&id_s, &now_s]).query(conn);
+    json_fcall_reply("topology_unmet_requires", r)
+}
+
+pub async fn topology_unmet_requires_async(conn: &mut AsyncConnection, site_id: &str, params: Value) -> CommandResult {
+    let (p, id_s, now_s) = match plan_unmet_requires(site_id, params) {
+        Ok(x) => x,
+        Err(e) => return CommandResult::error(e),
+    };
+    let c = match resolve_reasoning_constellation_async(conn, p.constellation.as_deref(), &id_s, site_id).await {
+        Ok(c) => c,
+        Err(e) => return CommandResult::error(e),
+    };
+    let r = fcall_ro(&c.key(), "GNODE_TOPO_UNMET_REQUIRES", &[&id_s, &now_s]).query_async(conn).await;
+    json_fcall_reply("topology_unmet_requires", r)
+}
+
 use crate::daemon::Command;
-use crate::integration::handlers::types::{AsyncCommandHandlerFn, CommandDescriptor, CommandHandlerFn};
+use crate::integration::handlers::types::{AsyncCommandHandlerFn, CommandDescriptor, CommandHandlerFn, Lane};
 
 macro_rules! sync_edge_handler {
     ($name:ident, $f:ident) => {
@@ -624,50 +929,203 @@ macro_rules! sync_edge_handler {
         }
     };
 }
+macro_rules! async_topo_handler {
+    ($name:ident, $f:ident) => {
+        fn $name<'a>(
+            command: &'a Command,
+            conn: &'a mut AsyncConnection,
+            site_id: &'a str,
+            _debug: bool,
+        ) -> Pin<Box<dyn Future<Output = CommandResult> + Send + 'a>> {
+            Box::pin(async move { $f(conn, site_id, command.parameters.clone()).await })
+        }
+    };
+}
 sync_edge_handler!(h_edge_add, edge_add);
 sync_edge_handler!(h_edge_remove, edge_remove);
 sync_edge_handler!(h_edge_list, edge_list);
 sync_edge_handler!(h_edge_validate, edge_validate);
+sync_edge_handler!(h_topology_deps, topology_deps);
+sync_edge_handler!(h_topology_dependents, topology_dependents);
+sync_edge_handler!(h_topology_blast_radius, topology_blast_radius);
+sync_edge_handler!(h_topology_cycle_check, topology_cycle_check);
+sync_edge_handler!(h_topology_unmet_requires, topology_unmet_requires);
 
-/// Registers the edge commands. They write through the Lua potential check, so they run on
-/// the sync lane only: an edge decision is ordered by nature.
+async_topo_handler!(h_topology_deps_async, topology_deps_async);
+async_topo_handler!(h_topology_dependents_async, topology_dependents_async);
+async_topo_handler!(h_topology_blast_radius_async, topology_blast_radius_async);
+async_topo_handler!(h_topology_cycle_check_async, topology_cycle_check_async);
+async_topo_handler!(h_topology_unmet_requires_async, topology_unmet_requires_async);
+
+/// Registers the edge commands (ordered sync lane) and read-only dependency reasoning
+/// commands (`Lane::Concurrent`, both sync and async handlers via `FCALL_RO`).
 pub fn register_commands(
     handlers: &mut std::collections::HashMap<String, CommandHandlerFn>,
-    _async_handlers: &mut std::collections::HashMap<String, AsyncCommandHandlerFn>,
+    async_handlers: &mut std::collections::HashMap<String, AsyncCommandHandlerFn>,
     descriptors: &mut Vec<CommandDescriptor>,
 ) {
     handlers.insert("topology_edge_add".to_string(), h_edge_add as CommandHandlerFn);
     handlers.insert("topology_edge_remove".to_string(), h_edge_remove as CommandHandlerFn);
     handlers.insert("topology_edge_list".to_string(), h_edge_list as CommandHandlerFn);
     handlers.insert("topology_edge_validate".to_string(), h_edge_validate as CommandHandlerFn);
+
+    for (lower, upper, sync_fn, async_fn) in [
+        ("topology_deps", "TOPOLOGY_DEPS", h_topology_deps as CommandHandlerFn, h_topology_deps_async as AsyncCommandHandlerFn),
+        ("topology_dependents", "TOPOLOGY_DEPENDENTS", h_topology_dependents as CommandHandlerFn, h_topology_dependents_async as AsyncCommandHandlerFn),
+        ("topology_blast_radius", "TOPOLOGY_BLAST_RADIUS", h_topology_blast_radius as CommandHandlerFn, h_topology_blast_radius_async as AsyncCommandHandlerFn),
+        ("topology_cycle_check", "TOPOLOGY_CYCLE_CHECK", h_topology_cycle_check as CommandHandlerFn, h_topology_cycle_check_async as AsyncCommandHandlerFn),
+        ("topology_unmet_requires", "TOPOLOGY_UNMET_REQUIRES", h_topology_unmet_requires as CommandHandlerFn, h_topology_unmet_requires_async as AsyncCommandHandlerFn),
+    ] {
+        handlers.insert(lower.to_string(), sync_fn);
+        handlers.insert(upper.to_string(), sync_fn);
+        async_handlers.insert(lower.to_string(), async_fn);
+        async_handlers.insert(upper.to_string(), async_fn);
+    }
+
     let edge_params = json!({ "type": "object", "properties": { "from": {"type": "string"}, "to": {"type": "string"}, "metadata": {"type": "object"} }, "required": ["from", "to"] });
     descriptors.push(CommandDescriptor {
         name: "topology_edge_add", category: "topology",
         description: "Add a dependency edge from -> to in the constellation; stored only if phi(from) > phi(to) (top-level layer, then fundamentality), so a cycle is impossible",
         params_schema: edge_params.clone(),
         returns_schema: json!({ "type": "object", "properties": { "ok": {"type": "boolean"}, "from": {"type": "string"}, "to": {"type": "string"} } }),
-        example: r#"{"cmd":"topology_edge_add","params":{"from":"nierto_com","to":"gCore"}}"#, async_capable: false, lane: crate::integration::handlers::types::Lane::Ordered,
+        example: r#"{"cmd":"topology_edge_add","params":{"from":"nierto_com","to":"gCore"}}"#, async_capable: false, lane: Lane::Ordered,
     });
     descriptors.push(CommandDescriptor {
         name: "topology_edge_remove", category: "topology",
         description: "Remove the dependency edge from -> to",
         params_schema: edge_params.clone(),
         returns_schema: json!({ "type": "object", "properties": { "ok": {"type": "boolean"} } }),
-        example: r#"{"cmd":"topology_edge_remove","params":{"from":"nierto_com","to":"gCore"}}"#, async_capable: false, lane: crate::integration::handlers::types::Lane::Ordered,
+        example: r#"{"cmd":"topology_edge_remove","params":{"from":"nierto_com","to":"gCore"}}"#, async_capable: false, lane: Lane::Ordered,
     });
     descriptors.push(CommandDescriptor {
         name: "topology_edge_list", category: "topology",
         description: "The ids an entity depends on (outgoing) or that depend on it (incoming), sorted",
         params_schema: json!({ "type": "object", "properties": { "id": {"type": "string"}, "direction": {"type": "string", "enum": ["outgoing", "incoming"]} }, "required": ["id"] }),
         returns_schema: json!({ "type": "object", "properties": { "id": {"type": "string"}, "direction": {"type": "string"}, "edges": {"type": "array", "items": {"type": "string"}} } }),
-        example: r#"{"cmd":"topology_edge_list","params":{"id":"nierto_com","direction":"outgoing"}}"#, async_capable: false, lane: crate::integration::handlers::types::Lane::Ordered,
+        example: r#"{"cmd":"topology_edge_list","params":{"id":"nierto_com","direction":"outgoing"}}"#, async_capable: false, lane: Lane::Ordered,
     });
     descriptors.push(CommandDescriptor {
         name: "topology_edge_validate", category: "topology",
         description: "Dry run of topology_edge_add: the potential of both ends and whether the edge would be stored",
         params_schema: edge_params,
         returns_schema: json!({ "type": "object", "properties": { "valid": {"type": "boolean"}, "phi_from": {"type": "array"}, "phi_to": {"type": "array"}, "reason": {"type": ["string", "null"]} } }),
-        example: r#"{"cmd":"topology_edge_validate","params":{"from":"gCore","to":"nierto_com"}}"#, async_capable: false, lane: crate::integration::handlers::types::Lane::Ordered,
+        example: r#"{"cmd":"topology_edge_validate","params":{"from":"gCore","to":"nierto_com"}}"#, async_capable: false, lane: Lane::Ordered,
+    });
+
+    let walk_params = json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "max_depth": {"type": "integer", "minimum": 0, "maximum": 64, "default": 16},
+            "kind": {"type": "string"},
+            "constellation": {"type": "string"}
+        },
+        "required": ["id"]
+    });
+    let walk_returns = json!({
+        "type": "object",
+        "properties": {
+            "ok": {"type": "boolean"},
+            "root": {"type": "string"},
+            "max_depth": {"type": "integer"},
+            "count": {"type": "integer"},
+            "direct": {"type": "array"},
+            "transitive": {"type": "array"},
+            "by_depth": {"type": "object"},
+            "edges": {"type": "array"}
+        }
+    });
+    descriptors.push(CommandDescriptor {
+        name: "topology_deps", category: "topology",
+        description: "Transitive outgoing dependency BFS over the one-topology graph (FCALL_RO GNODE_TOPO_DEPS)",
+        params_schema: walk_params.clone(),
+        returns_schema: walk_returns.clone(),
+        example: r#"{"cmd":"topology_deps","params":{"id":"nierto_com","max_depth":4}}"#,
+        async_capable: true, lane: Lane::Concurrent,
+    });
+    descriptors.push(CommandDescriptor {
+        name: "topology_dependents", category: "topology",
+        description: "Transitive incoming reverse-dependency BFS over the one-topology graph (FCALL_RO GNODE_TOPO_DEPENDENTS)",
+        params_schema: walk_params,
+        returns_schema: walk_returns,
+        example: r#"{"cmd":"topology_dependents","params":{"id":"gCore","max_depth":4}}"#,
+        async_capable: true, lane: Lane::Concurrent,
+    });
+    descriptors.push(CommandDescriptor {
+        name: "topology_blast_radius", category: "topology",
+        description: "Operator blast-radius analysis: reverse-dependency BFS plus node placement fan-out classifying affected services as down, degraded, or dependent (FCALL_RO GNODE_TOPO_BLAST_RADIUS)",
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 64, "default": 16},
+                "include_placements": {"type": "boolean", "default": true},
+                "constellation": {"type": "string"}
+            },
+            "required": ["id"]
+        }),
+        returns_schema: json!({
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "root": {"type": "string"},
+                "root_shape": {"type": "string"},
+                "direct_dependents": {"type": "array"},
+                "transitive_dependents": {"type": "array"},
+                "affected_placements": {"type": "array"},
+                "affected_services": {"type": "array"},
+                "total_impacted": {"type": "integer"},
+                "by_depth": {"type": "object"}
+            }
+        }),
+        example: r#"{"cmd":"topology_blast_radius","params":{"id":"node-alpha","max_depth":8}}"#,
+        async_capable: true, lane: Lane::Concurrent,
+    });
+    descriptors.push(CommandDescriptor {
+        name: "topology_cycle_check", category: "topology",
+        description: "Proposed-edge cycle & phi potential check (from, to) or operator whole-graph Kahn topological load order (FCALL_RO GNODE_TOPO_CYCLE_CHECK)",
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+                "constellation": {"type": "string"}
+            }
+        }),
+        returns_schema: json!({
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "mode": {"type": "string", "enum": ["edge", "graph"]},
+                "acyclic": {"type": "boolean"}
+            }
+        }),
+        example: r#"{"cmd":"topology_cycle_check","params":{"from":"nierto_com","to":"gCore"}}"#,
+        async_capable: true, lane: Lane::Concurrent,
+    });
+    descriptors.push(CommandDescriptor {
+        name: "topology_unmet_requires", category: "topology",
+        description: "Check edge REACH compliance (layer/peers/env/labels/active deny) and unmaterialized or missing m.depends_on declarations (FCALL_RO GNODE_TOPO_UNMET_REQUIRES)",
+        params_schema: json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "now_ms": {"type": "integer"},
+                "constellation": {"type": "string"}
+            }
+        }),
+        returns_schema: json!({
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "scope": {"type": "string"},
+                "ok_all": {"type": "boolean"},
+                "edge_reach_violations": {"type": "array"},
+                "missing_depends_on": {"type": "array"}
+            }
+        }),
+        example: r#"{"cmd":"topology_unmet_requires","params":{"id":"nierto_com"}}"#,
+        async_capable: true, lane: Lane::Concurrent,
     });
 }
 

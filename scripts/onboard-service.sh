@@ -590,11 +590,18 @@ if [[ "$ACL_EXISTS" == "true" && "$PASSWORD_EXISTS" == "true" && "$REGRANT" == "
     # missing holds the broad legacy powerset, and re-running produced
     # "already provisioned (skipping)" without ever recomposing it. The ACL
     # looked correct on every own-namespace check and was wider than declared.
-    log_info "Re-applying grants from the manifest (credential untouched)"
-    apply_service_grants
-    valkey_admin_cli ACL SETUSER "$ACL_USER" "$(acl_client_scan "$RESOLVED_YAML" "$SHAPE")" >/dev/null
-    valkey_admin_cli ACL SAVE >/dev/null 2>&1 || log_warning "ACL SAVE failed — the SCAN grant will NOT survive a ValKey restart"
-    log_success "Grants recomposed for ${ACL_USER}"
+    # Reset the full command allowlist as well (nocommands + ACL_CLIENT_COMMANDS
+    # + acl_client_scan) so stale legacy commands like +scan or +keys are stripped.
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_dry "Re-apply keyspace/channel grants and reset command list (nocommands + ACL_CLIENT_COMMANDS + $(acl_client_scan "$RESOLVED_YAML" "$SHAPE")) for ${ACL_USER}"
+    else
+        log_info "Re-applying grants from the manifest (credential untouched)"
+        apply_service_grants
+        valkey_admin_cli ACL SETUSER "$ACL_USER" nocommands "${ACL_CLIENT_COMMANDS[@]}" \
+            "$(acl_client_scan "$RESOLVED_YAML" "$SHAPE")" >/dev/null
+        valkey_admin_cli ACL SAVE >/dev/null 2>&1 || log_warning "ACL SAVE failed — the recomposed command/SCAN grants will NOT survive a ValKey restart"
+        log_success "Grants recomposed for ${ACL_USER}"
+    fi
 elif [[ "$ACL_EXISTS" == "true" && "$PASSWORD_EXISTS" == "true" && "$FORCE" != "true" ]]; then
     log_success "ACL user already provisioned (skipping — use --regrant to re-apply manifest policy)"
 elif [[ "$PASSWORD_EXISTS" == "true" && "$ACL_EXISTS" == "false" ]]; then

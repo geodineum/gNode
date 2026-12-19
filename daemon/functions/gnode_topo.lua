@@ -1606,3 +1606,754 @@ server.register_function{
         return 'OK'
     end
 }
+
+-- ============================================================================
+-- DEPENDENCY REASONING VERBS (R-14-TOPO-DEPS)
+-- All 5 functions are strictly read-only (`flags = { 'no-writes' }`) so both
+-- `<c>_client` and `geodineum_dashboard` can invoke them via `FCALL_RO` with
+-- zero ACL expansion.
+-- ============================================================================
+
+local MAX_DEPTH_DEFAULT = 16
+local MAX_DEPTH_CAP = 64
+
+-- ValKey's embedded lua-cjson encodes empty `{}` as JSON `{}` (no empty_array_mt).
+-- Tag explicit arrays with ARRAY_MT and emit deterministic sorted-key JSON.
+local ARRAY_MT = {}
+local function as_array(t)
+    return setmetatable(t or {}, ARRAY_MT)
+end
+
+local function json_val(v)
+    local tv = type(v)
+    if tv ~= 'table' then
+        return cjson.encode(v)
+    end
+    if getmetatable(v) == ARRAY_MT then
+        local parts = {}
+        for i = 1, #v do
+            parts[i] = json_val(v[i])
+        end
+        return '[' .. table.concat(parts, ',') .. ']'
+    end
+    local n = #v
+    if n > 0 then
+        local count = 0
+        for _ in pairs(v) do count = count + 1 end
+        if count == n then
+            local parts = {}
+            for i = 1, n do
+                parts[i] = json_val(v[i])
+            end
+            return '[' .. table.concat(parts, ',') .. ']'
+        end
+    end
+    local keys = {}
+    for k in pairs(v) do
+        if type(k) == 'string' or type(k) == 'number' then
+            keys[#keys + 1] = k
+        end
+    end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for i = 1, #keys do
+        local k = keys[i]
+        parts[i] = cjson.encode(tostring(k)) .. ':' .. json_val(v[k])
+    end
+    return '{' .. table.concat(parts, ',') .. '}'
+end
+
+local function sorted_smembers(key)
+    local members = server.call('SMEMBERS', key) or {}
+    table.sort(members)
+    return members
+end
+
+local function clamp_depth(arg)
+    if arg == nil or arg == '' then
+        return MAX_DEPTH_DEFAULT, nil
+    end
+    local d = tonumber(arg)
+    if not d then
+        return nil, 'max_depth must be an integer'
+    end
+    d = math.floor(d)
+    if d < 0 then d = 0 end
+    if d > MAX_DEPTH_CAP then d = MAX_DEPTH_CAP end
+    return d, nil
+end
+
+local function edge_meta(tk, from_id, to_id)
+    local raw = server.call('HGET', tk .. ':edges', from_id .. ':' .. to_id)
+    if not raw or raw == false then return {} end
+    local decoded, _ = safe_json_decode(raw)
+    if type(decoded) == 'table' then return decoded end
+    return {}
+end
+
+local function edge_matches_kind(meta, kind)
+    if not kind or kind == '' then return true end
+    if type(meta) ~= 'table' then return false end
+    if meta.kind == kind then return true end
+    if type(meta.m) == 'table' and meta.m.kind == kind then return true end
+    return false
+end
+
+local function node_summary(tk, id, depth)
+    local rec = load_record(tk, id)
+    return {
+        id = id,
+        sh = (rec and rec.sh) or '',
+        ly = (rec and tonumber(rec.ly)) or 0,
+        env = (rec and rec.env) or '',
+        depth = depth,
+    }
+end
+
+local function phi_of(tk, id)
+    local lraw = server.call('ZSCORE', tk .. ':ix:layer', id)
+    if not lraw then return nil, nil end
+    local top = math.floor(tonumber(lraw) / 2 ^ 40)
+    local fund = tonumber(server.call('ZSCORE', tk .. ':ix:fundamentality', id) or 0) or 0
+    return top, fund
+end
+
+local function now_ms_from_server()
+    local t = server.call('TIME')
+    return (tonumber(t[1]) or 0) * 1000 + math.floor((tonumber(t[2]) or 0) / 1000)
+end
+
+local function bfs_walk(tk, root, direction, max_depth, kind)
+    local visited = { [root] = 0 }
+    local queue = { { id = root, depth = 0 } }
+    local head = 1
+    local direct = as_array({})
+    local transitive = as_array({})
+    local by_depth = {}
+    local edges = as_array({})
+    local count = 0
+
+    while head <= #queue do
+        local cur = queue[head]
+        head = head + 1
+        if cur.depth < max_depth then
+            local next_depth = cur.depth + 1
+            local adj_key = (direction == 'out')
+                and (tk .. ':out:' .. cur.id)
+                or (tk .. ':in:' .. cur.id)
+            local neighbors = sorted_smembers(adj_key)
+            for _, nb in ipairs(neighbors) do
+                local from_id = (direction == 'out') and cur.id or nb
+                local to_id = (direction == 'out') and nb or cur.id
+                local meta = edge_meta(tk, from_id, to_id)
+                if edge_matches_kind(meta, kind) then
+                    edges[#edges + 1] = {
+                        from = from_id,
+                        to = to_id,
+                        depth = next_depth,
+                        meta = meta,
+                    }
+                    if visited[nb] == nil then
+                        visited[nb] = next_depth
+                        local item = node_summary(tk, nb, next_depth)
+                        if next_depth == 1 then
+                            direct[#direct + 1] = item
+                        else
+                            transitive[#transitive + 1] = item
+                        end
+                        local dk = tostring(next_depth)
+                        if not by_depth[dk] then by_depth[dk] = as_array({}) end
+                        by_depth[dk][#by_depth[dk] + 1] = item
+                        count = count + 1
+                        if next_depth < max_depth then
+                            queue[#queue + 1] = { id = nb, depth = next_depth }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return json_val({
+        ok = true,
+        root = root,
+        max_depth = max_depth,
+        count = count,
+        direct = direct,
+        transitive = transitive,
+        by_depth = by_depth,
+        edges = edges,
+    })
+end
+
+local function remaining_active_placements(tk, entity_id, excluded_node, excluded_pid)
+    local rec = load_record(tk, entity_id)
+    if rec and string.sub(rec.sh or '', 1, 1) == '3' then
+        local ring = server.call('ZRANGE', tk .. ':pl:' .. entity_id, 0, -1) or {}
+        local rem = 0
+        for _, rp in ipairs(ring) do
+            if rp ~= excluded_pid then
+                if excluded_node then
+                    local rr = load_record(tk, rp)
+                    if rr and rr.on ~= excluded_node then
+                        rem = rem + 1
+                    end
+                else
+                    rem = rem + 1
+                end
+            end
+        end
+        return rem
+    end
+    local pls = server.call('SMEMBERS', tk .. ':plof:' .. entity_id) or {}
+    local rem = 0
+    for _, rp in ipairs(pls) do
+        if rp ~= excluded_pid then
+            local rr = load_record(tk, rp)
+            if rr and (not excluded_node or rr.on ~= excluded_node) then
+                local h = (type(rr.pd) == 'table' and rr.pd[18]) or 0
+                local lc = (type(rr.pd) == 'table' and rr.pd[19]) or LIFECYCLE_ACTIVE
+                if on_ring(h, lc) then
+                    rem = rem + 1
+                end
+            end
+        end
+    end
+    return rem
+end
+
+local function check_reach_detailed(tk, caller, target, now_ms)
+    local lc = server.call('ZSCORE', tk .. ':ix:layer', caller)
+    local lt = server.call('ZSCORE', tk .. ':ix:layer', target)
+    if not lc or not lt then
+        return false, 'undeclared', as_array({})
+    end
+    lc = math.floor(tonumber(lc) / 2 ^ 40)
+    lt = math.floor(tonumber(lt) / 2 ^ 40)
+    local pc = tonumber(server.call('ZSCORE', tk .. ':ix:fundamentality', caller) or 0) or 0
+    local pt = tonumber(server.call('ZSCORE', tk .. ':ix:fundamentality', target) or 0) or 0
+    local below = lt < lc or (lt == lc and pt < pc)
+    if not below and server.call('SISMEMBER', tk .. ':peers:' .. caller, target) == 0 then
+        return false, 'layer', as_array({})
+    end
+    local ec = server.call('HGET', tk .. ':env', caller)
+    local et = server.call('HGET', tk .. ':env', target)
+    if not ec or not et then
+        return false, 'undeclared', as_array({})
+    end
+    if et ~= 'global' and et ~= ec then
+        return false, 'env', as_array({})
+    end
+    local reqs = sorted_smembers(tk .. ':req:' .. target)
+    local missing = as_array({})
+    for _, l in ipairs(reqs) do
+        if server.call('SISMEMBER', tk .. ':holds:' .. caller, l) == 0 then
+            missing[#missing + 1] = l
+        end
+    end
+    if #missing > 0 then
+        return false, 'label:' .. missing[1], missing
+    end
+    local d = server.call('ZSCORE', tk .. ':deny', caller .. '>' .. target)
+    if d and tonumber(d) > now_ms then
+        return false, 'deny', as_array({})
+    end
+    return true, 'reach', as_array({})
+end
+
+-- GNODE_TOPO_DEPS tk | id [max_depth] [kind]
+server.register_function{
+    function_name = 'GNODE_TOPO_DEPS', flags = { 'no-writes' },
+    callback = function(keys, args)
+        if #keys < 1 or #args < 1 or args[1] == '' then
+            return server.error_reply('GNODE_TOPO_DEPS tk | id [max_depth] [kind]')
+        end
+        local tk, root = keys[1], args[1]
+        if server.call('HEXISTS', tk .. ':entities', root) ~= 1 then
+            return server.error_reply('unknown entity ' .. root)
+        end
+        local max_depth, err = clamp_depth(args[2])
+        if err then return server.error_reply(err) end
+        local kind = (args[3] and args[3] ~= '') and args[3] or nil
+        return bfs_walk(tk, root, 'out', max_depth, kind)
+    end
+}
+
+-- GNODE_TOPO_DEPENDENTS tk | id [max_depth] [kind]
+server.register_function{
+    function_name = 'GNODE_TOPO_DEPENDENTS', flags = { 'no-writes' },
+    callback = function(keys, args)
+        if #keys < 1 or #args < 1 or args[1] == '' then
+            return server.error_reply('GNODE_TOPO_DEPENDENTS tk | id [max_depth] [kind]')
+        end
+        local tk, root = keys[1], args[1]
+        if server.call('HEXISTS', tk .. ':entities', root) ~= 1 then
+            return server.error_reply('unknown entity ' .. root)
+        end
+        local max_depth, err = clamp_depth(args[2])
+        if err then return server.error_reply(err) end
+        local kind = (args[3] and args[3] ~= '') and args[3] or nil
+        return bfs_walk(tk, root, 'in', max_depth, kind)
+    end
+}
+
+-- GNODE_TOPO_BLAST_RADIUS tk | id [max_depth] [include_placements]
+server.register_function{
+    function_name = 'GNODE_TOPO_BLAST_RADIUS', flags = { 'no-writes' },
+    callback = function(keys, args)
+        if #keys < 1 or #args < 1 or args[1] == '' then
+            return server.error_reply('GNODE_TOPO_BLAST_RADIUS tk | id [max_depth] [include_placements]')
+        end
+        local tk, root = keys[1], args[1]
+        local root_rec = load_record(tk, root)
+        if not root_rec then
+            return server.error_reply('unknown entity ' .. root)
+        end
+        local max_depth, err = clamp_depth(args[2])
+        if err then return server.error_reply(err) end
+        local include_placements = not (args[3] == 'false' or args[3] == '0')
+        local root_shape = root_rec.sh or ''
+
+        local visited = { [root] = 0 }
+        local queue = { { id = root, depth = 0 } }
+        local head = 1
+        local direct_dependents = as_array({})
+        local transitive_dependents = as_array({})
+        local by_depth = {}
+        local affected_placements = as_array({})
+        local service_impact = {}
+
+        local function record_impacted(eid, depth, impact, rem)
+            if visited[eid] == nil then
+                visited[eid] = depth
+                local item = node_summary(tk, eid, depth)
+                if depth == 1 then
+                    direct_dependents[#direct_dependents + 1] = item
+                else
+                    transitive_dependents[#transitive_dependents + 1] = item
+                end
+                local dk = tostring(depth)
+                if not by_depth[dk] then by_depth[dk] = as_array({}) end
+                by_depth[dk][#by_depth[dk] + 1] = item
+                if depth < max_depth then
+                    queue[#queue + 1] = { id = eid, depth = depth }
+                end
+            end
+            local prev = service_impact[eid]
+            if not prev or (prev.impact == 'dependent' and impact ~= 'dependent') then
+                service_impact[eid] = {
+                    id = eid,
+                    impact = impact,
+                    remaining_placements = rem,
+                }
+            end
+        end
+
+        if include_placements then
+            if root_shape == '1' then
+                local pl_ids = sorted_smembers(tk .. ':plon:' .. root)
+                for _, pid in ipairs(pl_ids) do
+                    local prec = load_record(tk, pid)
+                    local of_id = prec and prec.of or ''
+                    affected_placements[#affected_placements + 1] = {
+                        id = pid,
+                        sh = prec and prec.sh or '',
+                        of = of_id,
+                        on = prec and prec.on or root,
+                        env = prec and prec.env or '',
+                    }
+                    if of_id ~= '' and server.call('HEXISTS', tk .. ':entities', of_id) == 1 then
+                        local rem = remaining_active_placements(tk, of_id, root, pid)
+                        local impact = (rem == 0) and 'down' or 'degraded'
+                        if max_depth >= 1 then
+                            record_impacted(of_id, 1, impact, rem)
+                        else
+                            service_impact[of_id] = {
+                                id = of_id,
+                                impact = impact,
+                                remaining_placements = rem,
+                            }
+                        end
+                    end
+                end
+            elseif root_shape == '4.1' or root_shape == '4.2' then
+                local of_id = root_rec.of or ''
+                affected_placements[#affected_placements + 1] = {
+                    id = root,
+                    sh = root_shape,
+                    of = of_id,
+                    on = root_rec.on or '',
+                    env = root_rec.env or '',
+                }
+                if of_id ~= '' and server.call('HEXISTS', tk .. ':entities', of_id) == 1 then
+                    local rem = remaining_active_placements(tk, of_id, nil, root)
+                    local impact = (rem == 0) and 'down' or 'degraded'
+                    if max_depth >= 1 then
+                        record_impacted(of_id, 1, impact, rem)
+                    else
+                        service_impact[of_id] = {
+                            id = of_id,
+                            impact = impact,
+                            remaining_placements = rem,
+                        }
+                    end
+                end
+            else
+                local pl_ids = sorted_smembers(tk .. ':plof:' .. root)
+                for _, pid in ipairs(pl_ids) do
+                    local prec = load_record(tk, pid)
+                    affected_placements[#affected_placements + 1] = {
+                        id = pid,
+                        sh = prec and prec.sh or '',
+                        of = prec and prec.of or root,
+                        on = prec and prec.on or '',
+                        env = prec and prec.env or '',
+                    }
+                end
+            end
+        end
+
+        -- Reverse BFS over <tk>:in:* from root and every directly impacted `of`
+        while head <= #queue do
+            local cur = queue[head]
+            head = head + 1
+            if cur.depth < max_depth then
+                local next_depth = cur.depth + 1
+                local callers = sorted_smembers(tk .. ':in:' .. cur.id)
+                for _, caller in ipairs(callers) do
+                    if visited[caller] == nil then
+                        local rem = remaining_active_placements(tk, caller, (root_shape == '1') and root or nil, nil)
+                        record_impacted(caller, next_depth, 'dependent', rem)
+                    end
+                end
+            end
+        end
+
+        table.sort(direct_dependents, function(a, b) return a.id < b.id end)
+        table.sort(transitive_dependents, function(a, b)
+            if a.depth ~= b.depth then return a.depth < b.depth end
+            return a.id < b.id
+        end)
+        for _, list in pairs(by_depth) do
+            table.sort(list, function(a, b) return a.id < b.id end)
+        end
+        local affected_services = as_array({})
+        for _, s in pairs(service_impact) do
+            affected_services[#affected_services + 1] = s
+        end
+        table.sort(affected_services, function(a, b) return a.id < b.id end)
+
+        return json_val({
+            ok = true,
+            root = root,
+            root_shape = root_shape,
+            direct_dependents = direct_dependents,
+            transitive_dependents = transitive_dependents,
+            affected_placements = affected_placements,
+            affected_services = affected_services,
+            total_impacted = #affected_services,
+            by_depth = by_depth,
+        })
+    end
+}
+
+-- GNODE_TOPO_CYCLE_CHECK tk | [from] [to]
+server.register_function{
+    function_name = 'GNODE_TOPO_CYCLE_CHECK', flags = { 'no-writes' },
+    callback = function(keys, args)
+        if #keys < 1 then
+            return server.error_reply('GNODE_TOPO_CYCLE_CHECK tk | [from] [to]')
+        end
+        local tk = keys[1]
+        local from_id = (args[1] and args[1] ~= '') and args[1] or nil
+        local to_id = (args[2] and args[2] ~= '') and args[2] or nil
+
+        if (from_id and not to_id) or (not from_id and to_id) then
+            return server.error_reply('GNODE_TOPO_CYCLE_CHECK requires either 0 args (graph) or 2 args (from, to)')
+        end
+
+        -- Pair mode: check proposed edge from_id -> to_id
+        if from_id and to_id then
+            local lf, pf = phi_of(tk, from_id)
+            local lt, pt = phi_of(tk, to_id)
+            local phi_from = lf and as_array({ lf, pf }) or cjson.null
+            local phi_to = lt and as_array({ lt, pt }) or cjson.null
+
+            if from_id == to_id then
+                return json_val({
+                    ok = true,
+                    mode = 'edge',
+                    from = from_id,
+                    to = to_id,
+                    acyclic = false,
+                    valid_phi = false,
+                    would_cycle = true,
+                    path = as_array({ from_id, to_id }),
+                    phi_from = phi_from,
+                    phi_to = phi_to,
+                    reason = 'self_edge',
+                })
+            end
+
+            if server.call('HEXISTS', tk .. ':entities', from_id) ~= 1 then
+                return json_val({
+                    ok = true,
+                    mode = 'edge',
+                    from = from_id,
+                    to = to_id,
+                    acyclic = false,
+                    valid_phi = false,
+                    would_cycle = false,
+                    path = as_array({}),
+                    phi_from = phi_from,
+                    phi_to = phi_to,
+                    reason = 'source_not_found',
+                })
+            end
+            if server.call('HEXISTS', tk .. ':entities', to_id) ~= 1 then
+                return json_val({
+                    ok = true,
+                    mode = 'edge',
+                    from = from_id,
+                    to = to_id,
+                    acyclic = false,
+                    valid_phi = false,
+                    would_cycle = false,
+                    path = as_array({}),
+                    phi_from = phi_from,
+                    phi_to = phi_to,
+                    reason = 'target_not_found',
+                })
+            end
+
+            local valid_phi = (lf ~= nil and lt ~= nil) and (lf > lt or (lf == lt and pf > pt))
+
+            -- BFS reachability to_id ->* from_id over <tk>:out:*
+            local visited = { [to_id] = true }
+            local parent = {}
+            local queue = { to_id }
+            local head = 1
+            local found = false
+            while head <= #queue and not found do
+                local cur = queue[head]
+                head = head + 1
+                for _, nb in ipairs(sorted_smembers(tk .. ':out:' .. cur)) do
+                    if not visited[nb] then
+                        visited[nb] = true
+                        parent[nb] = cur
+                        if nb == from_id then
+                            found = true
+                            break
+                        end
+                        queue[#queue + 1] = nb
+                    end
+                end
+            end
+
+            local path = as_array({})
+            if found then
+                local rev = {}
+                local cur = from_id
+                while cur do
+                    rev[#rev + 1] = cur
+                    cur = parent[cur]
+                end
+                for i = #rev, 1, -1 do
+                    path[#path + 1] = rev[i]
+                end
+            end
+
+            local would_cycle = found
+            local reason = 'ok'
+            if would_cycle then
+                reason = 'would_cycle'
+            elseif not lf or not lt then
+                reason = 'missing_layer'
+            elseif not valid_phi then
+                reason = 'phi_violation'
+            end
+
+            return json_val({
+                ok = true,
+                mode = 'edge',
+                from = from_id,
+                to = to_id,
+                acyclic = not would_cycle,
+                valid_phi = valid_phi,
+                would_cycle = would_cycle,
+                path = path,
+                phi_from = phi_from,
+                phi_to = phi_to,
+                reason = reason,
+            })
+        end
+
+        -- Whole-graph mode: Kahn's topological sort (dependency-first load order)
+        local all_ids = server.call('HKEYS', tk .. ':entities') or {}
+        table.sort(all_ids)
+        local entity_set = {}
+        local dep_count = {}
+        local rev_adj = {}
+        for _, id in ipairs(all_ids) do
+            entity_set[id] = true
+            dep_count[id] = 0
+            rev_adj[id] = {}
+        end
+
+        local edge_count = 0
+        for _, u in ipairs(all_ids) do
+            local outs = sorted_smembers(tk .. ':out:' .. u)
+            for _, v in ipairs(outs) do
+                edge_count = edge_count + 1
+                if entity_set[v] then
+                    dep_count[u] = dep_count[u] + 1
+                    rev_adj[v][#rev_adj[v] + 1] = u
+                end
+            end
+        end
+
+        local current = as_array({})
+        for _, id in ipairs(all_ids) do
+            if dep_count[id] == 0 then
+                current[#current + 1] = id
+            end
+        end
+
+        local load_order = as_array({})
+        local levels = as_array({})
+        while #current > 0 do
+            levels[#levels + 1] = current
+            local next_level = as_array({})
+            for _, v in ipairs(current) do
+                load_order[#load_order + 1] = v
+                for _, u in ipairs(rev_adj[v]) do
+                    dep_count[u] = dep_count[u] - 1
+                    if dep_count[u] == 0 then
+                        next_level[#next_level + 1] = u
+                    end
+                end
+            end
+            table.sort(next_level)
+            current = next_level
+        end
+
+        local cycle_nodes = as_array({})
+        for _, id in ipairs(all_ids) do
+            if dep_count[id] > 0 then
+                cycle_nodes[#cycle_nodes + 1] = id
+            end
+        end
+
+        return json_val({
+            ok = true,
+            mode = 'graph',
+            acyclic = (#cycle_nodes == 0),
+            entity_count = #all_ids,
+            edge_count = edge_count,
+            load_order = load_order,
+            levels = levels,
+            cycle_nodes = cycle_nodes,
+        })
+    end
+}
+
+-- GNODE_TOPO_UNMET_REQUIRES tk | [id] [now_ms]
+server.register_function{
+    function_name = 'GNODE_TOPO_UNMET_REQUIRES', flags = { 'no-writes' },
+    callback = function(keys, args)
+        if #keys < 1 then
+            return server.error_reply('GNODE_TOPO_UNMET_REQUIRES tk | [id] [now_ms]')
+        end
+        local tk = keys[1]
+        local scope_id = (args[1] and args[1] ~= '') and args[1] or nil
+        local now_ms
+        if args[2] and args[2] ~= '' then
+            now_ms = tonumber(args[2])
+            if not now_ms then
+                return server.error_reply('now_ms must be a number')
+            end
+        else
+            now_ms = now_ms_from_server()
+        end
+
+        if scope_id and server.call('HEXISTS', tk .. ':entities', scope_id) ~= 1 then
+            return server.error_reply('unknown entity ' .. scope_id)
+        end
+
+        local edge_reach_violations = as_array({})
+        local missing_depends_on = as_array({})
+
+        -- (a) Edge REACH violations
+        if scope_id then
+            for _, target in ipairs(sorted_smembers(tk .. ':out:' .. scope_id)) do
+                local ok_r, reason, missing = check_reach_detailed(tk, scope_id, target, now_ms)
+                if not ok_r then
+                    edge_reach_violations[#edge_reach_violations + 1] = {
+                        from = scope_id,
+                        to = target,
+                        reason = reason,
+                        missing_labels = missing,
+                    }
+                end
+            end
+        else
+            local edge_keys = server.call('HKEYS', tk .. ':edges') or {}
+            table.sort(edge_keys)
+            for _, ek in ipairs(edge_keys) do
+                local f, t = string.match(ek, '^(.-):(.+)$')
+                if f and t then
+                    local ok_r, reason, missing = check_reach_detailed(tk, f, t, now_ms)
+                    if not ok_r then
+                        edge_reach_violations[#edge_reach_violations + 1] = {
+                            from = f,
+                            to = t,
+                            reason = reason,
+                            missing_labels = missing,
+                        }
+                    end
+                end
+            end
+        end
+
+        -- (b) Unmaterialized / missing m.depends_on
+        local entity_ids
+        if scope_id then
+            entity_ids = { scope_id }
+        else
+            entity_ids = server.call('HKEYS', tk .. ':entities') or {}
+            table.sort(entity_ids)
+        end
+
+        for _, eid in ipairs(entity_ids) do
+            local rec = load_record(tk, eid)
+            if rec and type(rec.m) == 'table' and type(rec.m.depends_on) == 'table' then
+                for _, target in ipairs(rec.m.depends_on) do
+                    if type(target) == 'string' and target ~= '' then
+                        if server.call('HEXISTS', tk .. ':entities', target) ~= 1 then
+                            missing_depends_on[#missing_depends_on + 1] = {
+                                from = eid,
+                                target = target,
+                                reason = 'missing_entity',
+                            }
+                        elseif server.call('SISMEMBER', tk .. ':out:' .. eid, target) == 0 then
+                            missing_depends_on[#missing_depends_on + 1] = {
+                                from = eid,
+                                target = target,
+                                reason = 'unmaterialized_edge',
+                            }
+                        end
+                    end
+                end
+            end
+        end
+
+        local ok_all = (#edge_reach_violations == 0) and (#missing_depends_on == 0)
+        return json_val({
+            ok = true,
+            scope = scope_id or 'constellation',
+            ok_all = ok_all,
+            edge_reach_violations = edge_reach_violations,
+            missing_depends_on = missing_depends_on,
+        })
+    end
+}

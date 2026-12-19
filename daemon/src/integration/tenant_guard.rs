@@ -14,11 +14,13 @@ use serde_json::Value;
 const REGISTER: [&str; 1] = ["register_service"];
 const DEREGISTER: [&str; 1] = ["deregister_service"];
 const EDGE_WRITE: [&str; 2] = ["topology_edge_add", "topology_edge_remove"];
+const TOPOLOGY_SELF_SCOPED: [&str; 2] = ["topology_deps", "topology_dependents"];
 const CHANNEL_OPERATOR: [&str; 6] = ["channel_open", "direct_provision", "channel_info", "channel_list", "direct_info", "direct_list"];
-const OPERATOR_ORCHESTRATION: [&str; 7] = [
+const OPERATOR_ORCHESTRATION: [&str; 8] = [
     "constellation_status",
     "topology_checkpoint",
     "topology_what_if",
+    "topology_blast_radius",
     "extension_supervisor_status",
     "custom_topo_create",
     "custom_topo_drop",
@@ -75,6 +77,36 @@ pub fn refusal(tenant: &str, command: &str, p: &Value) -> Option<String> {
     } else if EDGE_WRITE.contains(&c) {
         if text(p, "from") != tenant {
             return Some(format!("{} may change only its own edges, not those of {:?}", tenant, text(p, "from")));
+        }
+    } else if TOPOLOGY_SELF_SCOPED.contains(&c) {
+        if !text(p, "constellation").is_empty() {
+            return Some(format!("{} may not query another constellation with {}", tenant, command));
+        }
+        if text(p, "id") != tenant {
+            return Some(format!("{} may run {} only for itself, not {:?}", tenant, command, text(p, "id")));
+        }
+    } else if c == "topology_cycle_check" {
+        if !text(p, "constellation").is_empty() {
+            return Some(format!("{} may not query another constellation with {}", tenant, command));
+        }
+        let from = text(p, "from");
+        let to = text(p, "to");
+        if from.is_empty() || to.is_empty() {
+            return Some(format!("{} may not run whole-graph {}: estate load ordering belongs to the operator", tenant, command));
+        }
+        if from != tenant {
+            return Some(format!("{} may cycle-check only its own edges, not those of {:?}", tenant, from));
+        }
+    } else if c == "topology_unmet_requires" {
+        if !text(p, "constellation").is_empty() {
+            return Some(format!("{} may not query another constellation with {}", tenant, command));
+        }
+        let id = text(p, "id");
+        if id.is_empty() {
+            return Some(format!("{} may not run whole-constellation {}: estate audit belongs to the operator", tenant, command));
+        }
+        if id != tenant {
+            return Some(format!("{} may inspect unmet_requires only for itself, not {:?}", tenant, id));
         }
     } else if CHANNEL_OPERATOR.contains(&c) {
         return Some(format!("{} may not open or list channels: channels are provisioned by the operator", tenant));
@@ -326,6 +358,7 @@ mod tests {
         let hostile = json!({"id": "site_b", "service_id": "site_b", "from": "site_b", "name": "deps", "confirm": "CONFIRM",
             "stream": "{site_b}:gnode:unified:production", "endpoint_registry": "{site_b}:gnode:endpoints"});
         let guarded = |c: &str| REGISTER.contains(&c) || DEREGISTER.contains(&c) || EDGE_WRITE.contains(&c)
+            || TOPOLOGY_SELF_SCOPED.contains(&c) || c == "topology_cycle_check" || c == "topology_unmet_requires"
             || CHANNEL_OPERATOR.contains(&c) || OPERATOR_ORCHESTRATION.contains(&c)
             || STREAM_READ.contains(&c) || DISCOVER_ENDPOINTS.contains(&c)
             || c == "register_format" || c == "rf" || c.starts_with("topo_") || c.starts_with("registry_") || c.starts_with("cross_");
@@ -378,5 +411,37 @@ mod tests {
         let mut own = Command { parameters: json!({"service_id": "site_a"}), ..c.clone() };
         assert!(apply("{site_a}:gnode:unified:production", &mut own).is_none());
         assert_eq!(tenant_of_stream("no-tag"), None);
+    }
+
+    #[test]
+    fn dependency_reasoning_verbs_are_scoped_to_self_and_whole_graph_is_operator_only() {
+        // Blast radius is always operator-only (reveals other tenants' sites on nodes/providers)
+        for alias in ["topology_blast_radius", "TOPOLOGY_BLAST_RADIUS", "topologyBlastRadius"] {
+            assert!(refused(alias, json!({"id": "site_a"})), "{alias} must refuse even self for tenant");
+            assert!(refused(alias, json!({"id": "node-alpha"})), "{alias}");
+        }
+        // deps / dependents: self allowed, other entities & foreign constellations refused
+        for cmd in ["topology_deps", "TOPOLOGY_DEPS", "topology_dependents", "TOPOLOGY_DEPENDENTS"] {
+            assert!(!refused(cmd, json!({"id": "site_a"})), "{cmd} self allowed");
+            assert!(refused(cmd, json!({"id": "site_b"})), "{cmd} other tenant refused");
+            assert!(refused(cmd, json!({"id": "gCore"})), "{cmd} shared component refused");
+            assert!(refused(cmd, json!({})), "{cmd} missing id refused");
+            assert!(refused(cmd, json!({"id": "site_a", "constellation": "acme"})), "{cmd} foreign constellation refused");
+        }
+        // cycle_check: whole-graph refused, pair from self allowed, pair from other refused
+        for cmd in ["topology_cycle_check", "TOPOLOGY_CYCLE_CHECK"] {
+            assert!(refused(cmd, json!({})), "{cmd} whole-graph refused for tenant");
+            assert!(refused(cmd, json!({"from": "site_b", "to": "gCore"})), "{cmd} other from refused");
+            assert!(refused(cmd, json!({"from": "site_a"})), "{cmd} missing to refused");
+            assert!(!refused(cmd, json!({"from": "site_a", "to": "gCore"})), "{cmd} self edge check allowed");
+            assert!(refused(cmd, json!({"from": "site_a", "to": "gCore", "constellation": "acme"})), "{cmd} foreign constellation refused");
+        }
+        // unmet_requires: whole-constellation refused, self allowed, other refused
+        for cmd in ["topology_unmet_requires", "TOPOLOGY_UNMET_REQUIRES"] {
+            assert!(refused(cmd, json!({})), "{cmd} whole-constellation refused for tenant");
+            assert!(refused(cmd, json!({"id": "site_b"})), "{cmd} other tenant refused");
+            assert!(!refused(cmd, json!({"id": "site_a"})), "{cmd} self audit allowed");
+            assert!(refused(cmd, json!({"id": "site_a", "constellation": "acme"})), "{cmd} foreign constellation refused");
+        }
     }
 }

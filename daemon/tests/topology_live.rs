@@ -383,3 +383,260 @@ fn a_query_finds_what_does_not_declare_an_axis() {
     let found = ids(&c.query(&mut conn, "3", &Filters::default().without("protocol"), 0).unwrap());
     assert!(!found.iter().any(|i| i == "gflow" || i == "geodine" || i == "nierto_com"));
 }
+
+#[test]
+#[ignore]
+fn dependency_reasoning_deps_dependents_depth_and_kind_filters() {
+    let Some(mut conn) = connect() else { return };
+    seed(&mut conn);
+    let c = Constellation::new("geodineum");
+
+    // 4-hop chain: nierto_com -> geodine -> gflow -> gCore -> ValKey
+    // plus soft shortcut: nierto_com -> gCore (kind=soft)
+    assert!(c.add_edge(&mut conn, "nierto_com", "geodine", &serde_json::json!({"kind": "hard"})).unwrap().ok);
+    assert!(c.add_edge(&mut conn, "geodine", "gflow", &serde_json::json!({"kind": "hard"})).unwrap().ok);
+    assert!(c.add_edge(&mut conn, "gflow", "gCore", &serde_json::json!({"kind": "hard"})).unwrap().ok);
+    assert!(c.add_edge(&mut conn, "gCore", "ValKey", &serde_json::json!({"kind": "hard"})).unwrap().ok);
+    assert!(c.add_edge(&mut conn, "nierto_com", "gCore", &serde_json::json!({"kind": "soft"})).unwrap().ok);
+
+    // Typed get_edges via FCALL_RO
+    let ge = c.get_edges(&mut conn, "nierto_com", "outgoing").unwrap();
+    assert_eq!(ge.outgoing_count, 2);
+    assert_eq!(ge.outgoing["geodine"]["kind"], "hard");
+    assert_eq!(ge.outgoing["gCore"]["kind"], "soft");
+
+    // Full outgoing BFS from nierto_com
+    let d_all = c.deps(&mut conn, "nierto_com", None, None).unwrap();
+    assert!(d_all.ok);
+    assert_eq!(d_all.root, "nierto_com");
+    assert_eq!(d_all.max_depth, 16);
+    assert_eq!(d_all.count, 4);
+    let direct_ids: Vec<&str> = d_all.direct.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(direct_ids, vec!["gCore", "geodine"]);
+    let trans_ids: Vec<&str> = d_all.transitive.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(trans_ids, vec!["ValKey", "gflow"]);
+    assert_eq!(d_all.by_depth["1"].len(), 2);
+    assert_eq!(d_all.by_depth["2"].len(), 2);
+    assert_eq!(d_all.edges.len(), 5, "all induced edges including diamond gflow->gCore");
+
+    // Kind filter = "hard": skips nierto_com -> gCore (soft), so gCore is now depth 3 and ValKey depth 4
+    let d_hard = c.deps(&mut conn, "nierto_com", None, Some("hard")).unwrap();
+    assert_eq!(d_hard.count, 4);
+    assert_eq!(d_hard.by_depth["1"][0].id, "geodine");
+    assert_eq!(d_hard.by_depth["2"][0].id, "gflow");
+    assert_eq!(d_hard.by_depth["3"][0].id, "gCore");
+    assert_eq!(d_hard.by_depth["4"][0].id, "ValKey");
+
+    // Depth cap = 2 on hard chain: only geodine (1) and gflow (2)
+    let d_cap2 = c.deps(&mut conn, "nierto_com", Some(2), Some("hard")).unwrap();
+    assert_eq!(d_cap2.max_depth, 2);
+    assert_eq!(d_cap2.count, 2);
+    assert_eq!(d_cap2.direct.len(), 1);
+    assert_eq!(d_cap2.transitive.len(), 1);
+    assert_eq!(d_cap2.transitive[0].id, "gflow");
+
+    // Depth cap clamping > 64 -> 64
+    let d_clamped = c.deps(&mut conn, "ValKey", Some(999), None).unwrap();
+    assert_eq!(d_clamped.max_depth, 64);
+    assert_eq!(d_clamped.count, 0);
+    assert!(d_clamped.direct.is_empty());
+    assert!(d_clamped.edges.is_empty());
+
+    // Reverse BFS (dependents) from ValKey
+    let rev = c.dependents(&mut conn, "ValKey", None, Some("hard")).unwrap();
+    assert_eq!(rev.root, "ValKey");
+    assert_eq!(rev.count, 4);
+    assert_eq!(rev.direct.len(), 1);
+    assert_eq!(rev.direct[0].id, "gCore");
+    assert_eq!(rev.by_depth["2"][0].id, "gflow");
+    assert_eq!(rev.by_depth["3"][0].id, "geodine");
+    assert_eq!(rev.by_depth["4"][0].id, "nierto_com");
+
+    // Remove soft edge and verify
+    assert!(c.remove_edge(&mut conn, "nierto_com", "gCore").unwrap().ok);
+    let ge_after = c.get_edges(&mut conn, "nierto_com", "outgoing").unwrap();
+    assert_eq!(ge_after.outgoing_count, 1);
+    assert_eq!(c.verify(&mut conn).unwrap(), "OK");
+}
+
+#[test]
+#[ignore]
+fn blast_radius_distinguishes_down_degraded_and_cascading_dependents() {
+    let Some(mut conn) = connect() else { return };
+    seed(&mut conn);
+    let c = Constellation::new("geodineum");
+
+    // geodine runs ONLY on node-alpha -> draining node-alpha makes geodine "down" (0 remaining)
+    // gflow runs on node-alpha AND node-beta -> draining node-alpha makes gflow "degraded" (1 remaining)
+    place(&mut conn, "geodine@node-alpha", "4.2", "geodine", "node-alpha", "geodine", "1");
+    place(&mut conn, "gflow@node-alpha", "4.2", "gflow", "node-alpha", "gflow", "1");
+    place(&mut conn, "gflow@node-beta", "4.2", "gflow", "node-beta", "gflow", "1");
+
+    // nierto_com depends on geodine -> cascades as "dependent" at depth 2 when node-alpha drains
+    c.add_edge(&mut conn, "nierto_com", "geodine", &serde_json::json!({"kind": "hard"})).unwrap();
+
+    let br = c.blast_radius(&mut conn, "node-alpha", None, None).unwrap();
+    assert!(br.ok);
+    assert_eq!(br.root, "node-alpha");
+    assert_eq!(br.root_shape, "1");
+    assert_eq!(br.affected_placements.len(), 2);
+    assert_eq!(br.total_impacted, 3, "geodine + gflow + nierto_com");
+
+    let by_id: HashMap<&str, (&str, usize)> = br
+        .affected_services
+        .iter()
+        .map(|s| (s.id.as_str(), (s.impact.as_str(), s.remaining_placements)))
+        .collect();
+    assert_eq!(by_id["geodine"], ("down", 0));
+    assert_eq!(by_id["gflow"], ("degraded", 1));
+    assert_eq!(by_id["nierto_com"], ("dependent", 0));
+    assert_eq!(br.direct_dependents.len(), 2);
+    assert_eq!(br.transitive_dependents.len(), 1);
+    assert_eq!(br.transitive_dependents[0].id, "nierto_com");
+    assert_eq!(br.by_depth["2"][0].id, "nierto_com");
+
+    // Service root blast radius collects :plof:<id> and reverse dependents
+    let svc_br = c.blast_radius(&mut conn, "geodine", None, Some(true)).unwrap();
+    assert_eq!(svc_br.root_shape, "3.3");
+    assert_eq!(svc_br.affected_placements.len(), 1);
+    assert_eq!(svc_br.affected_placements[0].id, "geodine@node-alpha");
+    assert_eq!(svc_br.direct_dependents.len(), 1);
+    assert_eq!(svc_br.direct_dependents[0].id, "nierto_com");
+
+    // include_placements=false omits placement fan-out on node-alpha
+    let no_pl = c.blast_radius(&mut conn, "node-alpha", None, Some(false)).unwrap();
+    assert!(no_pl.affected_placements.is_empty());
+    assert_eq!(no_pl.total_impacted, 0);
+}
+
+#[test]
+#[ignore]
+fn cycle_check_covers_pair_phi_reachability_and_kahn_load_order() {
+    let Some(mut conn) = connect() else { return };
+    seed(&mut conn);
+    let c = Constellation::new("geodineum");
+
+    c.add_edge(&mut conn, "nierto_com", "geodine", &serde_json::json!({})).unwrap();
+    c.add_edge(&mut conn, "geodine", "gflow", &serde_json::json!({})).unwrap();
+    c.add_edge(&mut conn, "gflow", "gCore", &serde_json::json!({})).unwrap();
+    c.add_edge(&mut conn, "gCore", "ValKey", &serde_json::json!({})).unwrap();
+
+    // 1. Valid downhill pair
+    let ok_pair = c.cycle_check(&mut conn, Some(("nierto_com", "ValKey"))).unwrap();
+    assert_eq!(ok_pair.mode, "edge");
+    assert!(ok_pair.acyclic);
+    assert_eq!(ok_pair.valid_phi, Some(true));
+    assert_eq!(ok_pair.would_cycle, Some(false));
+    assert_eq!(ok_pair.reason.as_deref(), Some("ok"));
+    assert!(ok_pair.path.is_empty());
+
+    // 2. Self-edge
+    let self_pair = c.cycle_check(&mut conn, Some(("gflow", "gflow"))).unwrap();
+    assert!(!self_pair.acyclic);
+    assert_eq!(self_pair.would_cycle, Some(true));
+    assert_eq!(self_pair.reason.as_deref(), Some("self_edge"));
+
+    // 3. Reverse edge that WOULD form a cycle (ValKey -> nierto_com when nierto_com ->* ValKey exists)
+    let cyc_pair = c.cycle_check(&mut conn, Some(("ValKey", "nierto_com"))).unwrap();
+    assert!(!cyc_pair.acyclic);
+    assert_eq!(cyc_pair.valid_phi, Some(false));
+    assert_eq!(cyc_pair.would_cycle, Some(true));
+    assert_eq!(cyc_pair.reason.as_deref(), Some("would_cycle"));
+    assert_eq!(cyc_pair.path, vec!["nierto_com", "geodine", "gflow", "gCore", "ValKey"]);
+
+    // 4. Uphill edge with NO reverse path (node-alpha -> gCore): acyclic=true, valid_phi=false
+    let phi_pair = c.cycle_check(&mut conn, Some(("node-alpha", "gCore"))).unwrap();
+    assert!(phi_pair.acyclic);
+    assert_eq!(phi_pair.valid_phi, Some(false));
+    assert_eq!(phi_pair.would_cycle, Some(false));
+    assert_eq!(phi_pair.reason.as_deref(), Some("phi_violation"));
+
+    // 5. Whole-graph Kahn topological sort (load order: dependencies first)
+    let g = c.cycle_check(&mut conn, None).unwrap();
+    assert_eq!(g.mode, "graph");
+    assert!(g.acyclic);
+    assert_eq!(g.entity_count, Some(9));
+    assert_eq!(g.edge_count, Some(4));
+    assert!(g.cycle_nodes.is_empty());
+    let pos = |id: &str| g.load_order.iter().position(|x| x == id).unwrap();
+    assert!(pos("ValKey") < pos("gCore"));
+    assert!(pos("gCore") < pos("gflow"));
+    assert!(pos("gflow") < pos("geodine"));
+    assert!(pos("geodine") < pos("nierto_com"));
+    assert_eq!(g.levels.len(), 5, "5 dependency waves");
+
+    // 6. Inject raw cycle edge directly in ValKey to prove Kahn detects cycle_nodes
+    let _: i64 = redis::cmd("SADD").arg(format!("{TK}:out:ValKey")).arg("gCore").query(&mut conn).unwrap();
+    let g_cyc = c.cycle_check(&mut conn, None).unwrap();
+    assert!(!g_cyc.acyclic);
+    assert!(g_cyc.cycle_nodes.contains(&"ValKey".to_string()));
+    assert!(g_cyc.cycle_nodes.contains(&"gCore".to_string()));
+}
+
+#[test]
+#[ignore]
+fn unmet_requires_detects_reach_labels_active_deny_and_missing_depends_on() {
+    let Some(mut conn) = connect() else { return };
+    seed(&mut conn);
+    let c = Constellation::new("geodineum");
+
+    // Register a component with m.depends_on referencing one materialized edge, one unmaterialized edge, and one missing entity
+    let rec_with_deps = {
+        let code = layer_code("3.2").unwrap();
+        let mut pd = vec![0.0f64; 24];
+        let mut pr = vec!["0".to_string(); 24];
+        pd[0] = code as f64 / Q48;
+        pr[0] = ((code as i128) << 16).to_string();
+        pd[17] = 1.0; pr[17] = (1i128 << 64).to_string();
+        pd[18] = 0.25; pr[18] = (1i128 << 62).to_string();
+        serde_json::json!({
+            "ly": code,
+            "env": "production",
+            "pd": pd,
+            "pr": pr,
+            "m": { "depends_on": ["gCore", "gflow", "ghost_db"] }
+        }).to_string()
+    };
+    let _: String = fcall(&mut conn, "GNODE_TOPO_REGISTER", &["app_x", "3.2", &rec_with_deps, "{}", "{}"]).unwrap();
+
+    // Materialize app_x -> gCore and gCore -> ValKey
+    c.add_edge(&mut conn, "app_x", "gCore", &serde_json::json!({})).unwrap();
+    c.add_edge(&mut conn, "gCore", "ValKey", &serde_json::json!({})).unwrap();
+
+    // Label violation: ValKey requires ["audit", "credentials"], gCore holds only ["audit"]
+    c.label(&mut conn, "ValKey", &[], &["audit".into(), "credentials".into()], &[]).unwrap();
+    c.label(&mut conn, "gCore", &["audit".into()], &[], &[]).unwrap();
+
+    // Active deny: app_x -> gCore denied from 1000..1500
+    c.deny(&mut conn, "app_x", "gCore", 1000, 500).unwrap();
+
+    // Whole-constellation check at t=1200
+    let u = c.unmet_requires(&mut conn, None, Some(1200)).unwrap();
+    assert!(u.ok);
+    assert_eq!(u.scope, "constellation");
+    assert!(!u.ok_all);
+    assert_eq!(u.edge_reach_violations.len(), 2);
+    let v_deny = u.edge_reach_violations.iter().find(|v| v.from == "app_x" && v.to == "gCore").unwrap();
+    assert_eq!(v_deny.reason, "deny");
+    let v_lbl = u.edge_reach_violations.iter().find(|v| v.from == "gCore" && v.to == "ValKey").unwrap();
+    assert_eq!(v_lbl.reason, "label:credentials");
+    assert_eq!(v_lbl.missing_labels, vec!["credentials"]);
+
+    assert_eq!(u.missing_depends_on.len(), 2);
+    assert!(u.missing_depends_on.iter().any(|m| m.from == "app_x" && m.target == "gflow" && m.reason == "unmaterialized_edge"));
+    assert!(u.missing_depends_on.iter().any(|m| m.from == "app_x" && m.target == "ghost_db" && m.reason == "missing_entity"));
+
+    // Scoped check for app_x at t=1600 (after deny TTL expires): 0 reach violations, still 2 missing_depends_on
+    let scoped = c.unmet_requires(&mut conn, Some("app_x"), Some(1600)).unwrap();
+    assert_eq!(scoped.scope, "app_x");
+    assert!(!scoped.ok_all);
+    assert!(scoped.edge_reach_violations.is_empty(), "deny expired at t=1600");
+    assert_eq!(scoped.missing_depends_on.len(), 2);
+
+    // Fix gCore labels -> gCore scoped check becomes completely clean!
+    c.label(&mut conn, "gCore", &["audit".into(), "credentials".into()], &[], &[]).unwrap();
+    let gcore_ok = c.unmet_requires(&mut conn, Some("gCore"), Some(1600)).unwrap();
+    assert!(gcore_ok.ok_all);
+    assert!(gcore_ok.edge_reach_violations.is_empty());
+    assert!(gcore_ok.missing_depends_on.is_empty());
+}

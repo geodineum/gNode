@@ -49,9 +49,20 @@ ACL_PROXY_COMMANDS=(
 # `keyspace_scan: true|false` decides; without it a site keeps SCAN (gCore's cache
 # invalidation and admin pages list the site's keys through it) and any other shape does not.
 acl_client_scan() {
-    local v=""
-    [[ -n "${1:-}" && -r "$1" ]] && command -v yq >/dev/null 2>&1 \
-        && v="$(yq eval '.keyspace_scan' "$1" 2>/dev/null)"
+    local v="" line=""
+    if [[ -n "${1:-}" && -r "$1" ]]; then
+        if command -v yq >/dev/null 2>&1; then
+            v="$(yq eval '.keyspace_scan' "$1" 2>/dev/null | tr -d '[:space:]"'"'"'' || true)"
+        fi
+        # Fallback when yq is missing/unavailable or returns empty/null: strict line-anchored
+        # grep so `keyspace_scan: false` on a site manifest NEVER silently falls through to `+scan`.
+        if [[ "$v" != "true" && "$v" != "false" ]]; then
+            line="$(grep -m 1 -E '^[[:space:]]*keyspace_scan:[[:space:]]*["'"'"']?(true|false)["'"'"']?([[:space:]]*(#.*)?)?$' "$1" 2>/dev/null || true)"
+            if [[ -n "$line" ]]; then
+                v="$(sed -E 's/^[[:space:]]*keyspace_scan:[[:space:]]*["'"'"']?(true|false).*$/\1/' <<<"$line")"
+            fi
+        fi
+    fi
     case "$v" in
         true) echo "+scan" ;;
         false) echo "-scan" ;;
