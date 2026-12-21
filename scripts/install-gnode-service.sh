@@ -162,16 +162,19 @@ if [ ! -f "$PROJECT_ROOT/daemon/target/release/gnode-daemon" ]; then
     exit 1
 fi
 
-# Check if password file exists (ACL daemon password preferred, fallback to default)
-if [ -f "$PROJECT_ROOT/.gnode/valkey_daemon.password" ]; then
+# Check if password file exists (per-node or ACL daemon password preferred, fallback to legacy)
+if [ -f "$PROJECT_ROOT/.gnode/valkey_node.password" ]; then
+    echo "✓ Using per-node ACL credentials (.gnode/valkey_node.password)"
+elif [ -f "$PROJECT_ROOT/.gnode/valkey_daemon.password" ]; then
     echo "✓ Using ACL daemon credentials (.gnode/valkey_daemon.password)"
 elif [ -f "$PROJECT_ROOT/.gnode/valkey.password" ]; then
     echo "⚠ Warning: Using legacy password authentication (.gnode/valkey.password)"
     echo "  For better security, consider migrating to ACL authentication"
 else
     echo "Error: ValKey password file not found"
-    echo "  Expected: $PROJECT_ROOT/.gnode/valkey_daemon.password (ACL)"
-    echo "  Or: $PROJECT_ROOT/.gnode/valkey.password (legacy)"
+    echo "  Expected: $PROJECT_ROOT/.gnode/valkey_node.password (per-node ACL)"
+    echo "  Or:       $PROJECT_ROOT/.gnode/valkey_daemon.password (ACL)"
+    echo "  Or:       $PROJECT_ROOT/.gnode/valkey.password (legacy)"
     echo "Please run scripts/setup-valkey-smart.sh first"
     exit 1
 fi
@@ -366,7 +369,7 @@ DEPLOY_OWNER="$(grep -s '^DEPLOY_USER=' /etc/geodineum/deploy.env | cut -d= -f2)
 if [ -z "$DEPLOY_OWNER" ] || ! id -u "$DEPLOY_OWNER" >/dev/null 2>&1; then
     DEPLOY_OWNER="$GNODE_USER"
 fi
-PROD_DIR="/opt/geodineum/gNode"
+PROD_DIR="${GEODINEUM_ROOT:-${INSTALL_ROOT:-/opt/geodineum}}/gNode"
 if [ -d "$PROD_DIR" ]; then
     chown -R "$DEPLOY_OWNER:$GNODE_GROUP" "$PROD_DIR"
     # 0751 (was 0750). o+x allows www-data (and other non-gnode
@@ -412,11 +415,13 @@ if [ -d "$PROD_DIR" ]; then
     # Per-file ownership (follows symlinks intentionally — acts on the
     # canonical files in /etc/geodineum/credentials/).
     if [ -e "$PROD_DIR/.gnode" ]; then
-        # Daemon password: gnode:gnode (daemon only, no PHP access)
-        if [ -f "$PROD_DIR/.gnode/valkey_daemon.password" ]; then
-            chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/.gnode/valkey_daemon.password"
-            chmod 640 "$PROD_DIR/.gnode/valkey_daemon.password"
-        fi
+        # Daemon / per-node passwords: gnode:gnode (daemon only, no PHP access)
+        for dpw in valkey_daemon.password valkey_node.password; do
+            if [ -f "$PROD_DIR/.gnode/$dpw" ]; then
+                chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/.gnode/$dpw"
+                chmod 640 "$PROD_DIR/.gnode/$dpw"
+            fi
+        done
 
         # Client passwords: gnode:www-data (PHP needs read access)
         for pwfile in "$PROD_DIR/.gnode"/valkey_client_*.password; do
@@ -425,7 +430,7 @@ if [ -d "$PROD_DIR" ]; then
                 chmod 640 "$pwfile"
             fi
         done 2>/dev/null || true
-        echo "  - valkey_daemon.password: gnode:gnode (daemon only)"
+        echo "  - valkey_{daemon,node}.password: gnode:gnode (daemon only)"
         echo "  - valkey_client_*.password: gnode:www-data (PHP readable)"
     fi
 
@@ -467,15 +472,9 @@ if [ -d "$DEV_DIR" ] && [ "$DEV_DIR" != "$PROD_DIR" ]; then
     fi
 fi
 
-# gNode extensions directories — deploy-user owned for the same reason as
-# PROD_DIR (these are git working trees the deploy user must keep pulling)
-for ext_dir in /opt/geodineum/Geodineum-COMMS /opt/geodineum/Geodineum-BAK; do
-    if [ -d "$ext_dir" ]; then
-        chown -R "$DEPLOY_OWNER:$GNODE_GROUP" "$ext_dir"
-        chmod 750 "$ext_dir"
-        echo "✓ Set ownership of $ext_dir (750, owner ${DEPLOY_OWNER})"
-    fi
-done
+# Sibling components (Geodineum-COMMS, Geodineum-BAK, etc.) manage their own
+# ownership and service-user group (e.g., geodineum-comms, root:gnode) via
+# Geodineum/install.sh and geodeploy.sh; do not clobber them here.
 echo
 
 # install daemon.env to /etc/geodineum/components/gnode-daemon/.
@@ -630,7 +629,7 @@ fi
 echo
 
 # Install log rotation for gCore/WordPress logs
-GNODE_BAK_DIR="/opt/geodineum/Geodineum-BAK"
+GNODE_BAK_DIR="${GEODINEUM_ROOT:-${INSTALL_ROOT:-/opt/geodineum}}/Geodineum-BAK"
 LOGROTATE_SRC="$GNODE_BAK_DIR/config/logrotate"
 LOG_ARCHIVE_DIR="$GNODE_BAK_DIR/logs"
 
