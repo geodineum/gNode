@@ -250,17 +250,54 @@ pub fn load_valkey_tier() -> Result<()> {
     Ok(())
 }
 
+/// Read `VALKEY_NODE_USER=...` from node-identity.env (if present and readable).
+fn read_node_identity_user() -> Option<String> {
+    let path = std::env::var("GEODINEUM_NODE_IDENTITY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/etc/geodineum/components/gnode-daemon/node-identity.env".to_string());
+    let raw = std::fs::read_to_string(&path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("VALKEY_NODE_USER=") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Resolve (user, password) for ValKey auth. Honors VALKEY_PASSWORD_FILE
-/// override; otherwise tries `valkey_daemon.password` then `valkey.password`.
+/// override; otherwise tries per-node Bundle V2 identity (`valkey_node.password`
+/// + `node-identity.env`), then `valkey_daemon.password`, then `valkey.password`.
 fn resolve_credentials(creds_dir: &str) -> Result<(Option<String>, String)> {
     let override_path = std::env::var("VALKEY_PASSWORD_FILE").ok();
     if let Some(p) = override_path.as_deref() {
         if !p.is_empty() {
             let pw = read_password(p)?;
-            // Override path defaults to the daemon user; callers can change
-            // by setting VALKEY_USER explicitly.
-            let user = std::env::var("VALKEY_USER").ok();
+            // Override path defaults to VALKEY_USER, falling back to node-identity.env
+            // when pointing directly at valkey_node.password.
+            let user = std::env::var("VALKEY_USER")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if p.ends_with("/valkey_node.password") || p == "valkey_node.password" {
+                        read_node_identity_user()
+                    } else {
+                        None
+                    }
+                });
             return Ok((user, pw));
+        }
+    }
+
+    let node_path = format!("{}/valkey_node.password", creds_dir);
+    if std::fs::metadata(&node_path).is_ok() {
+        if let Some(node_user) = read_node_identity_user() {
+            let pw = read_password(&node_path)?;
+            return Ok((Some(node_user), pw));
         }
     }
 

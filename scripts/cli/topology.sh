@@ -25,8 +25,16 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST="${VALKEY_HOST:-127.0.0.1}"
 PORT="${VALKEY_PORT:-47445}"
 CRED_DIR="${GEODINEUM_CREDENTIALS_DIR:-/etc/geodineum/credentials}"
+if [[ -r /etc/geodineum/bootstrap.env ]]; then
+    [[ -z "${VALKEY_HOST:-}" ]] && HOST="$(sed -n 's/^VALKEY_HOST=//p' /etc/geodineum/bootstrap.env | head -n1)"
+    [[ -z "${VALKEY_PORT:-}" ]] && PORT="$(sed -n 's/^VALKEY_PORT=//p' /etc/geodineum/bootstrap.env | head -n1)"
+fi
+HOST="${HOST:-127.0.0.1}"; PORT="${PORT:-47445}"
+CLI="$(command -v valkey-cli || command -v redis-cli || true)"
+[[ -n "$CLI" ]] || { echo "topology: neither valkey-cli nor redis-cli found in PATH" >&2; exit 1; }
 source "$(dirname "${BASH_SOURCE[0]}")/constellation.sh"
 NS="$(gnode_cli_constellation)"
 TK="{${NS}}:gnode:constellation"
@@ -39,7 +47,7 @@ if [[ -z "$AUTH" ]]; then
     echo "topology: cannot read admin credential under $CRED_DIR — run with sudo" >&2
     exit 1
 fi
-vc() { REDISCLI_AUTH="$AUTH" redis-cli -p "$PORT" "$@"; }
+vc() { REDISCLI_AUTH="$AUTH" "$CLI" -h "$HOST" -p "$PORT" --no-auth-warning "$@"; }
 
 # Every entity, decoded: "<layer>\t<shape>\t<id>\t<env>\t<load>\t<health>\t<of>\t<on>"
 entities() {

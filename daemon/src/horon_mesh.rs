@@ -2147,13 +2147,18 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// Derive a deterministic 32-byte Ed25519 checkpoint signing seed from an explicit
-/// hex file (`GNODE_CHECKPOINT_KEY_PATH` supporting `ed25519:<hex>` or raw 64-hex),
-/// or generate a secure random per-process key if none is configured on disk.
+/// hex file (`GNODE_CHECKPOINT_KEY_PATH` supporting `hybrid-ed25519-mldsa65:<128-hex>`,
+/// `ed25519:<64-hex>`, or raw 64-hex), or generate a secure random per-process key if
+/// none is configured on disk.
 pub fn load_or_generate_signing_seed() -> [u8; 32] {
     if let Ok(path) = std::env::var("GNODE_CHECKPOINT_KEY_PATH") {
         if let Ok(content) = std::fs::read_to_string(path.trim()) {
             let trimmed = content.trim();
-            let hex_part = trimmed.strip_prefix("ed25519:").unwrap_or(trimmed).trim();
+            let hex_part = trimmed
+                .strip_prefix("hybrid-ed25519-mldsa65:")
+                .or_else(|| trimmed.strip_prefix("ed25519:"))
+                .unwrap_or(trimmed)
+                .trim();
             if hex_part.len() >= 64 {
                 if let Ok(bytes) = hex::decode(&hex_part[..64]) {
                     if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {

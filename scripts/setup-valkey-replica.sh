@@ -25,7 +25,16 @@
 
 set -euo pipefail
 
-VALKEY_CONF="${VALKEY_CONF:-/etc/valkey/valkey-gnode.conf}"
+VALKEY_CONF="${VALKEY_CONF:-}"
+if [[ -z "$VALKEY_CONF" ]]; then
+    for _cand in /etc/valkey/valkey.conf /etc/valkey/valkey-gnode.conf /usr/local/etc/valkey/valkey.conf; do
+        if [[ -f "$_cand" ]]; then
+            VALKEY_CONF="$_cand"
+            break
+        fi
+    done
+    VALKEY_CONF="${VALKEY_CONF:-/etc/valkey/valkey.conf}"
+fi
 MASTER_IP=""
 MASTER_PORT="47445"
 MASTER_PASSWORD_FILE=""
@@ -115,8 +124,13 @@ masterauth ${MASTER_PASSWORD}
 # === END GEODINEUM REPLICA CONFIG ===
 EOF
 
-# Lock down the conf since it now contains a password
-chown root:gnode "$VALKEY_CONF"
+# Lock down the conf since it now contains a password.
+# valkey-gnode.service runs as User=valkey Group=valkey, so group must be valkey.
+if getent group valkey >/dev/null 2>&1; then
+    chown root:valkey "$VALKEY_CONF"
+else
+    chown root:gnode "$VALKEY_CONF"
+fi
 chmod 640 "$VALKEY_CONF"
 
 echo "Replica configuration written to $VALKEY_CONF"

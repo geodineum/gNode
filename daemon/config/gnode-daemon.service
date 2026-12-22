@@ -11,6 +11,8 @@ Documentation=https://github.com/geodineum/gNode
 After=network.target valkey-gnode.service
 Wants=valkey-gnode.service
 PartOf=valkey-gnode.service
+StartLimitIntervalSec=60s
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -96,25 +98,24 @@ ExecReload=/bin/bash -c '\
   ${GNODE_DAEMON_BIN:-/opt/geodineum/gNode/daemon/target/release/gnode-daemon} \
   status'
 
-# Graceful shutdown (daemon self-loads connection params)
+# Graceful shutdown (daemon self-loads connection params; match this node's --node-id)
 ExecStop=/bin/bash -c '\
   PASS_FILE="${VALKEY_PASSWORD_FILE:-/etc/geodineum/credentials/valkey_daemon.password}"; \
   GNODE_REDIS_AUTH="$(cat $PASS_FILE)" \
   ${GNODE_DAEMON_BIN:-/opt/geodineum/gNode/daemon/target/release/gnode-daemon} \
+  --node-id "${GNODE_NODE_ID:-$(hostname -s)}" \
   stop'
 
-# Restart policy
+# Restart policy (StartLimit* lives in [Unit] where systemd honours it)
 Restart=on-failure
 RestartSec=5s
-StartLimitInterval=60s
-StartLimitBurst=3
 
 # Security hardening
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/opt/geodineum/gNode/.gnode /opt/geodineum/gNode/daemon/target /opt/geodineum/gNode/logs /var/log/geodineum/gnode /etc/geodineum
+ReadWritePaths=/opt/geodineum/gNode/.gnode /opt/geodineum/gNode/daemon/target /opt/geodineum/gNode/logs /var/log/geodineum/gnode /var/lib/geodineum/horon /etc/geodineum
 
 # Resource limits
 LimitNOFILE=65536

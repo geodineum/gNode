@@ -127,7 +127,7 @@ if ! getent passwd "$GNODE_USER" > /dev/null 2>&1; then
     echo "Creating user: $GNODE_USER"
     useradd --system \
         --gid "$GNODE_GROUP" \
-        --home-dir "/opt/geodineum" \
+        --home-dir "${GEODINEUM_ROOT:-${INSTALL_ROOT:-/opt/geodineum}}" \
         --no-create-home \
         --shell /usr/sbin/nologin \
         --comment "gNode Service Daemon" \
@@ -315,25 +315,35 @@ if systemctl cat gnode-daemon.service &>/dev/null; then
     echo
 fi
 
-# Copy service file
+# Copy service file and rewrite /opt/geodineum if installed under a custom root.
 echo "Installing service file..."
 cp "$SERVICE_FILE" "$SERVICE_DEST"
+_eff_root="${GEODINEUM_ROOT:-${INSTALL_ROOT:-/opt/geodineum}}"
+if [[ "$_eff_root" != "/opt/geodineum" ]]; then
+    sed -i "s|/opt/geodineum|${_eff_root}|g" "$SERVICE_DEST"
+fi
+
+# Detect whether bootstrap.env points at a remote ValKey (joined worker or replica).
+_bs_host=""
+if [[ -r /etc/geodineum/bootstrap.env ]]; then
+    _bs_host="$(sed -n 's/^VALKEY_HOST=//p' /etc/geodineum/bootstrap.env 2>/dev/null | head -n1)"
+fi
+_remote_valkey=false
+if [[ -n "$_bs_host" && "$_bs_host" != "127.0.0.1" && "$_bs_host" != "localhost" && "$_bs_host" != "::1" ]]; then
+    _remote_valkey=true
+fi
 
 # Rewrite the Valkey dependency to the unit that ACTUALLY exists on this
 # host (source-build → valkey-gnode.service, apt → valkey-server.service).
-# The shipped file hardcodes valkey-server.service; without this rewrite a
-# source-build host fails to start gnode-daemon (Requires= → missing unit).
+# For remote-ValKey workers (including replicas whose daemon writes to the
+# master over WireGuard), strip local ValKey dependencies and order after
+# wg-quick@wg-geodineum.service with unlimited StartLimitIntervalSec=0.
 _vk_unit="$(detect_valkey_unit)"
-if [[ -n "$_vk_unit" ]]; then
+if [[ -n "$_vk_unit" && "$_remote_valkey" != "true" ]]; then
     sed -i -E "s/valkey-(server|gnode)\.service/${_vk_unit}/g" "$SERVICE_DEST"
     echo "✓ Service file installed to $SERVICE_DEST (Valkey dependency: ${_vk_unit})"
 else
-    # No local ValKey unit — this is a constellation worker (full/headless)
-    # whose daemon connects to the MASTER's ValKey over the VPN. A
-    # Requires=/PartOf= on a nonexistent local unit would block start
-    # ("Unit valkey-gnode.service not found"), so strip the ValKey dependency
-    # entirely; the daemon reaches ValKey via VALKEY_HOST, not a local unit.
-    sed -i -E '/^(Requires|PartOf)=valkey-(server|gnode)\.service$/d' "$SERVICE_DEST"
+    sed -i -E '/^(Requires|Wants|PartOf)=valkey-(server|gnode)\.service$/d' "$SERVICE_DEST"
     _wg_after=""
     if [[ -f /etc/wireguard/wg-geodineum.conf ]]; then
         # Remote ValKey is only reachable over the tunnel — order after it
@@ -344,9 +354,10 @@ else
         sed -i '/^After=network.target network-online.target/a Wants=wg-quick@wg-geodineum.service' "$SERVICE_DEST"
     fi
     # The remote master may be mid-reboot when this worker boots (nightly
-    # restarts on both hosts) — a bounded StartLimit would give up for good
+    # restarts on both hosts) — a bounded StartLimit would give up for good.
+    # StartLimitIntervalSec lives in [Unit] where systemd honours it.
     sed -i -E 's/^StartLimitInterval(Sec)?=.*$/StartLimitIntervalSec=0/' "$SERVICE_DEST"
-    echo "✓ Service file installed to $SERVICE_DEST (no local ValKey — ValKey dependency stripped; daemon uses remote ValKey via VALKEY_HOST)"
+    echo "✓ Service file installed to $SERVICE_DEST (remote ValKey via VALKEY_HOST=${_bs_host:-unset}; ordered after WireGuard)"
 fi
 
 # Set permissions
@@ -415,13 +426,21 @@ if [ -d "$PROD_DIR" ]; then
     # Per-file ownership (follows symlinks intentionally — acts on the
     # canonical files in /etc/geodineum/credentials/).
     if [ -e "$PROD_DIR/.gnode" ]; then
-        # Daemon / per-node passwords: gnode:gnode (daemon only, no PHP access)
-        for dpw in valkey_daemon.password valkey_node.password; do
-            if [ -f "$PROD_DIR/.gnode/$dpw" ]; then
-                chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/.gnode/$dpw"
-                chmod 640 "$PROD_DIR/.gnode/$dpw"
+        # Daemon password: gnode:gnode (daemon only, no PHP access).
+        # Per-node password: gnode:geodineum-creds when group exists (so operator tools
+        # like bootstrap-loader / smoketest-node also work), else gnode:gnode.
+        if [ -f "$PROD_DIR/.gnode/valkey_daemon.password" ]; then
+            chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/.gnode/valkey_daemon.password"
+            chmod 640 "$PROD_DIR/.gnode/valkey_daemon.password"
+        fi
+        if [ -f "$PROD_DIR/.gnode/valkey_node.password" ]; then
+            if getent group geodineum-creds >/dev/null 2>&1; then
+                chown "$GNODE_USER:geodineum-creds" "$PROD_DIR/.gnode/valkey_node.password"
+            else
+                chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/.gnode/valkey_node.password"
             fi
-        done
+            chmod 640 "$PROD_DIR/.gnode/valkey_node.password"
+        fi
 
         # Client passwords: gnode:www-data (PHP needs read access)
         for pwfile in "$PROD_DIR/.gnode"/valkey_client_*.password; do
@@ -430,21 +449,22 @@ if [ -d "$PROD_DIR" ]; then
                 chmod 640 "$pwfile"
             fi
         done 2>/dev/null || true
-        echo "  - valkey_{daemon,node}.password: gnode:gnode (daemon only)"
+        echo "  - valkey_daemon.password: gnode:gnode (daemon only)"
+        echo "  - valkey_node.password: gnode:geodineum-creds (daemon + operator tools)"
         echo "  - valkey_client_*.password: gnode:www-data (PHP readable)"
     fi
 
-    # Required directories for systemd ProtectSystem=strict + ReadWritePaths
-    # These MUST exist before the service starts or namespace setup fails
-    for subdir in logs run .gnode/horon; do
+    # Required directories for systemd ProtectSystem=strict + ReadWritePaths.
+    # Horon .htt data lives in /var/lib/geodineum/horon (never inside /etc/geodineum/credentials/).
+    for subdir in logs run; do
         mkdir -p "$PROD_DIR/$subdir"
         chown "$GNODE_USER:$GNODE_GROUP" "$PROD_DIR/$subdir"
         chmod 750 "$PROD_DIR/$subdir"
     done
-    mkdir -p /var/log/geodineum/gnode
-    chown "$GNODE_USER:$GNODE_GROUP" /var/log/geodineum/gnode
-    chmod 750 /var/log/geodineum/gnode
-    echo "✓ Created required directories (logs, run, .gnode/horon, /var/log/geodineum/gnode)"
+    mkdir -p /var/log/geodineum/gnode /var/lib/geodineum/horon
+    chown "$GNODE_USER:$GNODE_GROUP" /var/log/geodineum/gnode /var/lib/geodineum/horon
+    chmod 750 /var/log/geodineum/gnode /var/lib/geodineum/horon
+    echo "✓ Created required directories (logs, run, /var/lib/geodineum/horon, /var/log/geodineum/gnode)"
 fi
 
 # Development directory (if different from production)
@@ -491,18 +511,17 @@ echo
 # Operators who hand-edited daemon.env keep their version.
 DAEMON_ENV_SRC="${SCRIPT_DIR:-$(dirname "$0")}/../config/daemon.env"
 DAEMON_ENV_DST="/etc/geodineum/components/gnode-daemon/daemon.env"
+_comp_grp="gnode"
+getent group geodineum-bootstrap >/dev/null 2>&1 && _comp_grp="geodineum-bootstrap"
 if [ -f "$DAEMON_ENV_SRC" ] && [ ! -f "$DAEMON_ENV_DST" ]; then
-    install -d -m 0755 -o gnode -g gnode /etc/geodineum/components/gnode-daemon
+    install -d -m 0750 -o gnode -g "$_comp_grp" /etc/geodineum/components/gnode-daemon
     install -m 0640 -o gnode -g gnode "$DAEMON_ENV_SRC" "$DAEMON_ENV_DST"
-    echo "✓ Installed daemon.env to $DAEMON_ENV_DST (sets VALKEY_USER=gnode_daemon)"
-    # A fresh copy carries the template's constellation; the installer's choice replaces it.
-    # An existing daemon.env keeps its list (it may serve several constellations).
-    if [ -n "${GNODE_CONSTELLATIONS:-}" ]; then
-        sed -i "s|^GNODE_CONSTELLATIONS=.*|GNODE_CONSTELLATIONS=\"${GNODE_CONSTELLATIONS}\"|" "$DAEMON_ENV_DST"
-        echo "✓ Constellation set to '${GNODE_CONSTELLATIONS}' in daemon.env"
+    if [[ "${_eff_root:-/opt/geodineum}" != "/opt/geodineum" ]]; then
+        sed -i "s|/opt/geodineum|${_eff_root}|g" "$DAEMON_ENV_DST"
     fi
+    echo "✓ Installed daemon.env to $DAEMON_ENV_DST (sets VALKEY_USER=gnode_daemon)"
 elif [ -f "$DAEMON_ENV_DST" ]; then
-    # Existing daemon.env — verify VALKEY_USER is set, warn if not.
+    # Existing daemon.env — verify VALKEY_USER is set, backfill GNODE_HORON_DIR if absent.
     if grep -qE '^VALKEY_USER=' "$DAEMON_ENV_DST"; then
         echo "  daemon.env exists with VALKEY_USER set"
     else
@@ -510,9 +529,24 @@ elif [ -f "$DAEMON_ENV_DST" ]; then
         echo "    Daemon will attempt empty-user auth and fail with AuthenticationFailed"
         echo "    Fix: add 'VALKEY_USER=\"gnode_daemon\"' to $DAEMON_ENV_DST"
     fi
+    if ! grep -qE '^GNODE_HORON_DIR=' "$DAEMON_ENV_DST"; then
+        echo 'GNODE_HORON_DIR="/var/lib/geodineum/horon"' >> "$DAEMON_ENV_DST"
+        echo "✓ Backfilled GNODE_HORON_DIR=/var/lib/geodineum/horon in daemon.env"
+    fi
 elif [ ! -f "$DAEMON_ENV_SRC" ]; then
     echo "⚠️  WARNING: template missing at $DAEMON_ENV_SRC — daemon.env NOT installed"
     echo "    Daemon will attempt empty-user auth and likely fail."
+fi
+
+# Constellations: when the installer explicitly passes GNODE_CONSTELLATIONS
+# (e.g. from a join bundle), sync it into daemon.env even on re-runs.
+if [ -n "${GNODE_CONSTELLATIONS:-}" ] && [ -f "$DAEMON_ENV_DST" ]; then
+    if grep -qE '^GNODE_CONSTELLATIONS=' "$DAEMON_ENV_DST"; then
+        sed -i "s|^GNODE_CONSTELLATIONS=.*|GNODE_CONSTELLATIONS=\"${GNODE_CONSTELLATIONS}\"|" "$DAEMON_ENV_DST"
+    else
+        echo "GNODE_CONSTELLATIONS=\"${GNODE_CONSTELLATIONS}\"" >> "$DAEMON_ENV_DST"
+    fi
+    echo "✓ Constellation set to '${GNODE_CONSTELLATIONS}' in daemon.env"
 fi
 
 # Node ID: ensure GNODE_NODE_ID is in daemon.env so the daemon registers a

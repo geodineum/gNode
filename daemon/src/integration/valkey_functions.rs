@@ -197,6 +197,7 @@ pub fn initialize_functions(
     
     match redis::cmd("FUNCTION")
         .arg("LOAD")
+        .arg("REPLACE")
         .arg(test_function)
         .query::<String>(&mut conn) {
         Ok(_) => {

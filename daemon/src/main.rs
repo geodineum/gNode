@@ -951,7 +951,8 @@ fn main() -> Result<()> {
         },
         Some(Commands::Stop) => {
             info!("Stopping daemon...");
-            stop_daemon(&redis_url, &cli.environment, &cli.stream_prefix)?;
+            let node_opt = if cli.daemon_name != "default" { Some(cli.daemon_name.as_str()) } else { None };
+            stop_daemon(&redis_url, &cli.environment, &cli.stream_prefix, node_opt)?;
         },
         Some(Commands::Status) => {
             info!("Checking daemon status...");
@@ -1122,7 +1123,7 @@ fn scan_keys(conn: &mut redis::Connection, pattern: &str) -> Result<Vec<String>>
 
 // Function to stop the daemon (will send a signal via Redis)
 // Note: Daemon is now site-agnostic, searches for all daemon PIDs in the environment
-fn stop_daemon(redis_url: &str, environment: &str, stream_prefix: &str) -> Result<()> {
+fn stop_daemon(redis_url: &str, environment: &str, stream_prefix: &str, node_id: Option<&str>) -> Result<()> {
     // Connect to Redis
     let client = redis::Client::open(redis_url)
         .map_err(GeometricError::Redis)?;
@@ -1130,13 +1131,14 @@ fn stop_daemon(redis_url: &str, environment: &str, stream_prefix: &str) -> Resul
     let mut conn = client.get_connection()
         .map_err(GeometricError::Redis)?;
 
-    // Only THIS node's daemon. The pid keys are shared — every node in the
-    // constellation writes one — and `kill` resolves a PID in the LOCAL namespace,
-    // so scanning them all meant running `kill <node-beta's pid>` here. It failed
-    // harmlessly ("No such process") only because that number happened not to
-    // exist locally; on a collision this would have killed an unrelated process,
-    // as root.
-    let this_node = gnode::integration::heartbeat::short_hostname();
+    // Only THIS node's daemon. Match --node-id / GNODE_NODE_ID first so joined
+    // nodes whose enrolled name differs from `hostname -s` stop their own PID key.
+    let this_node = node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("GNODE_NODE_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(gnode::integration::heartbeat::short_hostname);
     let pattern = format!("{}:daemon:pid:{}:*", stream_prefix, environment);
     let all_keys: Vec<String> = scan_keys(&mut conn, &pattern)?;
     let (pid_keys, elsewhere): (Vec<String>, Vec<String>) = all_keys

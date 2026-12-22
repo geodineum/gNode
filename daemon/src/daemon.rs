@@ -460,14 +460,15 @@ impl GNodeDaemon {
         let valkey_initialized = if self.is_master {
             info!("Initializing ValKey functions (master owns the library namespace)");
 
-            // Probe function support. This writes, which is why it is inside
-            // the master branch.
+            // Probe function support with REPLACE so restarts remain idempotent even when
+            // gnode_daemon's ACL denies -function|delete (leaving test_gnode loaded).
             let mut valkey_support_verified = false;
             match self.client.get_connection() {
                 Ok(mut conn) => {
                     let test_function = "#!lua name=test_gnode\nserver.register_function('TEST_PING', function() return 'PONG' end)";
                     let test_result: redis::RedisResult<String> = redis::cmd("FUNCTION")
                         .arg("LOAD")
+                        .arg("REPLACE")
                         .arg(test_function)
                         .query(&mut conn);
 

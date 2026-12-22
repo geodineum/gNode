@@ -56,7 +56,7 @@ NC="\033[0m"
 VALKEY_CONF="${VALKEY_CONF:-/etc/valkey/valkey-gnode.conf}"
 VALKEY_SERVICE="${VALKEY_SERVICE:-valkey-gnode}"
 VALKEY_PORT="${VALKEY_PORT:-47445}"
-VALKEY_LOG="${VALKEY_LOG:-/var/log/valkey-gsd/gsd-valkey.log}"
+VALKEY_LOG="${VALKEY_LOG:-}"
 
 WG_INTERFACE="wg-geodineum"
 WG_DIR="/etc/wireguard"
@@ -201,8 +201,22 @@ drop_state() {
 }
 
 detect_public_endpoint() {
-    local ip
-    ip=$(curl -s -4 ifconfig.me 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}')
+    if [[ -n "${GEODINEUM_MASTER_ENDPOINT:-}" ]]; then
+        echo "${GEODINEUM_MASTER_ENDPOINT}"
+        return 0
+    fi
+    local ip=""
+    ip=$(curl -fsS -4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+    if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip=$(curl -fsS -4 --max-time 5 https://ifconfig.me 2>/dev/null || true)
+    fi
+    if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log_error "Could not determine a valid IPv4 public endpoint (set GEODINEUM_MASTER_ENDPOINT=<ip:port>)"
+        return 1
+    fi
     echo "${ip}:${WG_PORT}"
 }
 
@@ -335,13 +349,21 @@ WGEOF
     else
         if [[ -f "$VALKEY_CONF" ]]; then
             local current_bind
-            current_bind=$(grep "^bind " "$VALKEY_CONF" | head -1)
-            save_state "original_bind" "$current_bind"
+            current_bind=$(grep -m1 "^bind " "$VALKEY_CONF" || true)
+            save_state "original_bind" "${current_bind:-bind 127.0.0.1 ::1}"
 
             if echo "$current_bind" | grep -q "$WG_MASTER_IP"; then
                 log_info "ValKey already binds to ${WG_MASTER_IP}"
             else
-                sed -i "s/^bind .*/bind 127.0.0.1 ${WG_MASTER_IP}/" "$VALKEY_CONF"
+                if [[ -n "$current_bind" ]]; then
+                    sed -i "s/^bind .*/bind 127.0.0.1 ${WG_MASTER_IP}/" "$VALKEY_CONF"
+                else
+                    printf '\nbind 127.0.0.1 %s\n' "$WG_MASTER_IP" >> "$VALKEY_CONF"
+                fi
+                if ! grep -q "^bind .*${WG_MASTER_IP}" "$VALKEY_CONF"; then
+                    log_error "Failed to update bind directive in ${VALKEY_CONF}"
+                    return 1
+                fi
                 systemctl restart "$VALKEY_SERVICE" 2>/dev/null
                 log_success "ValKey now binds to: 127.0.0.1 ${WG_MASTER_IP} (VPN only)"
             fi
@@ -626,8 +648,15 @@ deploy_fail2ban() {
         return
     fi
 
+    # Resolve actual ValKey logfile from $VALKEY_CONF; use systemd journal backend if absent.
+    local resolved_log="${VALKEY_LOG:-}"
+    if [[ -z "$resolved_log" && -f "$VALKEY_CONF" ]]; then
+        resolved_log="$(awk '/^logfile[[:space:]]+/{gsub(/"/, "", $2); print $2; exit}' "$VALKEY_CONF" 2>/dev/null || true)"
+    fi
+    [[ -z "$resolved_log" && -f /var/log/valkey/valkey-server.log ]] && resolved_log="/var/log/valkey/valkey-server.log"
+
     # Deploy filter (inline — no external template dependency)
-    cat > "${FAIL2BAN_FILTER_DIR}/valkey-auth.conf" << 'FILTEREOF'
+    cat > "${FAIL2BAN_FILTER_DIR}/valkey-auth.conf" << FILTEREOF
 # Fail2ban filter for ValKey authentication failures
 # Deployed when the mesh is set up (the first geodineum node add)
 
@@ -640,10 +669,16 @@ ignoreregex =
 
 datepattern = {^LN-BEG}
 
-journalmatch = _SYSTEMD_UNIT=valkey-gnode.service
+journalmatch = _SYSTEMD_UNIT=${VALKEY_SERVICE}.service
 FILTEREOF
 
-    # Deploy jail
+    # Deploy jail (file logpath when logfile exists, else systemd backend)
+    local backend_block
+    if [[ -n "$resolved_log" && -f "$resolved_log" ]]; then
+        backend_block="logpath  = ${resolved_log}"
+    else
+        backend_block="backend  = systemd"
+    fi
     cat > "${FAIL2BAN_JAIL_DIR}/valkey-auth.conf" << JAILEOF
 # Fail2ban jail for ValKey authentication brute-force protection
 #
@@ -658,14 +693,18 @@ FILTEREOF
 enabled  = true
 port     = ${VALKEY_PORT}
 filter   = valkey-auth
-logpath  = ${VALKEY_LOG}
+${backend_block}
 maxretry = 3
 findtime = 600
 bantime  = -1
 action   = iptables-allports[name=valkey-auth, protocol=tcp]
 JAILEOF
 
-    fail2ban-client reload 2>/dev/null && log_success "Fail2ban: ValKey auth jail active" || true
+    if fail2ban-client reload 2>/dev/null && fail2ban-client status valkey-auth >/dev/null 2>&1; then
+        log_success "Fail2ban: ValKey auth jail active (${backend_block})"
+    else
+        log_warning "Fail2ban: valkey-auth jail failed to activate — check 'sudo fail2ban-client status valkey-auth'"
+    fi
 }
 
 # =============================================================================
@@ -687,9 +726,12 @@ disable_protection() {
     log_success "WireGuard stopped"
 
     if [[ -f "$VALKEY_CONF" ]]; then
-        sed -i "s/^bind .*/bind 127.0.0.1/" "$VALKEY_CONF"
+        local orig_bind
+        orig_bind="$(read_state original_bind)"
+        [[ -z "$orig_bind" ]] && orig_bind="bind 127.0.0.1 ::1"
+        sed -i "s|^bind .*|${orig_bind}|" "$VALKEY_CONF"
         systemctl restart "$VALKEY_SERVICE" 2>/dev/null
-        log_success "ValKey reverted to localhost-only"
+        log_success "ValKey reverted to localhost-only (${orig_bind})"
     fi
 
     remove_valkey_wg_ordering
@@ -740,14 +782,26 @@ show_status() {
     local current_bind
     current_bind=$(grep -m1 "^bind " "$VALKEY_CONF" 2>/dev/null || echo "(unreadable without sudo)")
     echo "  ValKey bind:  ${current_bind:-unknown}"
-    local listening
-    listening=$(ss -tlnp 2>/dev/null | grep ":${VALKEY_PORT} " | awk '{print $4}' | tr '\n' ' ' || true)
+    local listening_lines listening
+    listening_lines=$(ss -tlnp 2>/dev/null | grep ":${VALKEY_PORT} " | awk '{print $4}' || true)
+    listening=$(printf '%s\n' "$listening_lines" | tr '\n' ' ' | sed 's/[[:space:]]*$//')
     echo "  Listening:    ${listening:-not running}"
 
-    if echo "$listening" | grep -qv "127.0.0.1\|10.66.0\|${WG_NETWORK}"; then
-        echo -e "  \033[31mWARNING: ValKey may be exposed on a public interface\033[0m"
+    if [[ -z "$listening_lines" ]]; then
+        echo "  Public:       N/A (ValKey not listening locally)"
     else
-        echo "  Public:       NOT EXPOSED (private VPN only)"
+        local exposed=() addr
+        while IFS= read -r addr; do
+            [[ -z "$addr" ]] && continue
+            if ! [[ "$addr" =~ ^(127\.0\.0\.1|\[::1\]|::1|${WG_NETWORK}\.[0-9]+):${VALKEY_PORT}$ ]]; then
+                exposed+=("$addr")
+            fi
+        done <<< "$listening_lines"
+        if [[ ${#exposed[@]} -gt 0 ]]; then
+            echo -e "  \033[31mWARNING: ValKey is exposed on non-private listener(s): ${exposed[*]}\033[0m"
+        else
+            echo "  Public:       NOT EXPOSED (private VPN/loopback only)"
+        fi
     fi
 
     if command -v fail2ban-client &>/dev/null; then
@@ -795,28 +849,22 @@ expand_node() {
         exit 1
     fi
 
-    # Mint the worker keypair on the master; the private key travels in the bundle.
-    local worker_priv worker_pub
-    worker_priv="$(wg genkey)"
-    worker_pub="$(printf '%s' "$worker_priv" | wg pubkey)"
-
-    # Register the peer (assigns VPN IP, appends to wg conf, hot-reloads).
-    add_peer "$name" "$worker_pub" "$endpoint"
-    local peer_ip; peer_ip="$(read_state "peer_${name}")"
-    [[ -z "$peer_ip" ]] && peer_ip="$(next_peer_ip)"
-
     local master_pub master_ep
     master_pub="$(read_state master_pubkey)"
-    master_ep="$(detect_public_endpoint)"
+    master_ep="$(detect_public_endpoint)" || return 1
 
     local cred_dir="/etc/geodineum/credentials"
     # Never distribute the master's shared valkey_daemon.password to joined nodes:
     # gnode_daemon holds FUNCTION LOAD rights on the master's ValKey.
+    # Only include valkey_replica.password when explicitly enrolling a replica node
+    # (gnode_replica holds +psync/+replconf which can pull a full RDB snapshot).
     local daemon_pw="" replica_pw=""
-    [[ -r "${cred_dir}/valkey_replica.password" ]] && replica_pw="$(cat "${cred_dir}/valkey_replica.password")"
+    if [[ "$NODE_TIER" == "replica" && -r "${cred_dir}/valkey_replica.password" ]]; then
+        replica_pw="$(cat "${cred_dir}/valkey_replica.password")"
+    fi
 
-    # Per-node ValKey identity (mandatory). Mint this node its own user of the
-    # daemon tier minus Lua library writes (acl-tiers.sh: -function|load/delete/flush/restore).
+    # Per-node ValKey identity (mandatory). Validate & mint BEFORE adding the WireGuard
+    # peer so an ACL failure never leaves an orphaned live WG peer or IP allocation.
     local node_user="gnode_node_$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
     local node_pw="" acl_rule_file="/etc/geodineum/components/gnode-daemon/acl-daemon-tier.rule"
     local admin_pwfile="${cred_dir}/valkey.password"
@@ -851,6 +899,16 @@ expand_node() {
         log_error "  Refusing to fall back to the shared gnode_daemon credential."
         return 1
     fi
+
+    # Mint the worker keypair on the master; the private key travels in the bundle.
+    local worker_priv worker_pub
+    worker_priv="$(wg genkey)"
+    worker_pub="$(printf '%s' "$worker_priv" | wg pubkey)"
+
+    # Register the peer (assigns VPN IP, appends to wg conf, hot-reloads).
+    add_peer "$name" "$worker_pub" "$endpoint"
+    local peer_ip; peer_ip="$(read_state "peer_${name}")"
+    [[ -z "$peer_ip" ]] && peer_ip="$(next_peer_ip)"
 
     # What the node needs to know to serve the same constellations as this master.
     local constellations

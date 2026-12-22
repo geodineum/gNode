@@ -467,8 +467,10 @@ check_layer_1() {
     check_path "$CONFIG_ROOT/credentials" d "/etc/geodineum/credentials/ exists" 1
     check_path "$CONFIG_ROOT/components" d "/etc/geodineum/components/ exists" 1
     check_path "$CONFIG_ROOT/components/gnode-daemon" d "/etc/geodineum/components/gnode-daemon/ exists" 1
-    check_path "$CONFIG_ROOT/components/gCore" d "/etc/geodineum/components/gCore/ exists" 1
-    check_path "$CONFIG_ROOT/sites" d "/etc/geodineum/sites/ exists" 1
+    if [[ -d "${GCORE_DIR:-$INSTALL_ROOT/gCore}" || -d "$CONFIG_ROOT/components/gCore" ]]; then
+        check_path "$CONFIG_ROOT/components/gCore" d "/etc/geodineum/components/gCore/ exists" 1
+        check_path "$CONFIG_ROOT/sites" d "/etc/geodineum/sites/ exists" 1
+    fi
 
     # Check install root
     check_path "$INSTALL_ROOT" d "/opt/geodineum/ exists" 1
@@ -518,7 +520,9 @@ check_layer_2() {
         check_mode "$CONFIG_ROOT/dashboard" 750 "dashboard/" 2
     fi
 
-    check_ownership "$CONFIG_ROOT/components" "$GNODE_USER" "$GNODE_GROUP" "components/" 2
+    local _exp_comp_grp="$GNODE_GROUP"
+    getent group geodineum-bootstrap >/dev/null 2>&1 && _exp_comp_grp="geodineum-bootstrap"
+    check_ownership "$CONFIG_ROOT/components" "$GNODE_USER" "$_exp_comp_grp" "components/" 2
     # sites/ → gnode:www-data 0750. gnode owns (daemon can create
     # per-site subdirs at runtime when WP-CLI provisions a new site);
     # www-data group traverses (gCore PHP). Per-site subdirs are
@@ -577,9 +581,21 @@ check_layer_3() {
     layer_header 3
 
     local creds_dir="$CONFIG_ROOT/credentials"
+    local node_id_file="$CONFIG_ROOT/components/gnode-daemon/node-identity.env"
+    local is_worker=false
+    if [[ -n "${VALKEY_HOST:-}" && "$VALKEY_HOST" != "127.0.0.1" && "$VALKEY_HOST" != "localhost" && "$VALKEY_HOST" != "::1" ]]; then
+        is_worker=true
+    fi
 
-    # Check daemon password
-    if [[ -f "$creds_dir/valkey_daemon.password" ]]; then
+    # Check daemon or per-node (Bundle V2) password
+    if [[ -f "$creds_dir/valkey_node.password" && -f "$node_id_file" ]]; then
+        record_check 3 PASS "valkey_node.password + node-identity.env exist (per-node Bundle V2 identity)"
+        if [[ -s "$creds_dir/valkey_node.password" ]]; then
+            record_check 3 PASS "valkey_node.password is not empty"
+        else
+            record_check 3 FAIL "valkey_node.password is empty"
+        fi
+    elif [[ -f "$creds_dir/valkey_daemon.password" ]]; then
         record_check 3 PASS "valkey_daemon.password exists"
         check_ownership "$creds_dir/valkey_daemon.password" "$GNODE_USER" "$GNODE_GROUP" "valkey_daemon.password ownership" 3
 
@@ -590,12 +606,14 @@ check_layer_3() {
             record_check 3 FAIL "valkey_daemon.password is empty"
         fi
     else
-        record_check 3 FAIL "valkey_daemon.password missing"
+        record_check 3 FAIL "valkey_daemon.password (or valkey_node.password + node-identity.env) missing"
     fi
 
-    # Check admin password
+    # Check admin password (master only — joined workers do not hold admin credentials)
     if [[ -f "$creds_dir/valkey.password" ]]; then
         record_check 3 PASS "valkey.password exists"
+    elif [[ "$is_worker" == "true" ]]; then
+        record_check 3 PASS "valkey.password absent on joined worker (expected — least privilege)"
     else
         record_check 3 WARN "valkey.password missing (admin access unavailable)"
     fi
@@ -742,9 +760,20 @@ check_layer_5() {
         return  # Skip auth checks if not reachable
     fi
 
-    # Check daemon auth
+    # Check daemon or per-node (Bundle V2) auth
     local creds_dir="$CONFIG_ROOT/credentials"
-    check_valkey_auth "gnode_daemon" "$creds_dir/valkey_daemon.password" "Daemon auth (gnode_daemon)" 5
+    local node_id_file="$CONFIG_ROOT/components/gnode-daemon/node-identity.env"
+    local is_remote_worker=false
+    if [[ -n "${VALKEY_HOST:-}" && "$VALKEY_HOST" != "127.0.0.1" && "$VALKEY_HOST" != "localhost" && "$VALKEY_HOST" != "::1" ]]; then
+        is_remote_worker=true
+    fi
+    if [[ -r "$creds_dir/valkey_node.password" && -r "$node_id_file" ]]; then
+        local _node_user
+        _node_user="$(sed -n 's/^VALKEY_NODE_USER=["'\'']\{0,1\}\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$node_id_file" 2>/dev/null | head -n1)"
+        check_valkey_auth "${_node_user:-gnode_daemon}" "$creds_dir/valkey_node.password" "Node auth (${_node_user:-unknown})" 5
+    else
+        check_valkey_auth "gnode_daemon" "$creds_dir/valkey_daemon.password" "Daemon auth (gnode_daemon)" 5
+    fi
 
     # Check client auth for registered sites
     for pwfile in "$creds_dir"/valkey_client_*.password; do
@@ -807,6 +836,8 @@ check_layer_5() {
         record_check 5 PASS "valkey-server service is running"
     elif systemctl is-active --quiet valkey-gnode 2>/dev/null; then
         record_check 5 PASS "valkey-gnode service is running (legacy unit name)"
+    elif [[ "$is_remote_worker" == "true" ]]; then
+        record_check 5 PASS "remote ValKey worker (VALKEY_HOST=$VALKEY_HOST — no local ValKey unit expected)"
     else
         record_check 5 WARN "no valkey systemd unit is running (looked for valkey-server, valkey-gnode)"
     fi
@@ -846,7 +877,7 @@ check_layer_6() {
         record_check 6 FAIL "Lua functions directory missing"
     fi
 
-    # gNode-Client
+    # gNode-Client (only checked on web/full nodes where installed)
     if [[ -d "$gnode_client_dir" ]]; then
         if [[ -f "$gnode_client_dir/vendor/autoload.php" ]]; then
             record_check 6 PASS "gNode-Client: vendor/autoload.php present"
@@ -855,11 +886,11 @@ check_layer_6() {
         else
             record_check 6 WARN "gNode-Client: not a composer project?"
         fi
-    else
+    elif [[ -d "$gcore_dir" ]]; then
         record_check 6 WARN "gNode-Client not installed at $gnode_client_dir"
     fi
 
-    # gCore
+    # gCore (only checked on web/full nodes where installed)
     if [[ -d "$gcore_dir" ]]; then
         if [[ -f "$gcore_dir/vendor/autoload.php" ]]; then
             record_check 6 PASS "gCore: vendor/autoload.php present"
@@ -868,8 +899,6 @@ check_layer_6() {
         else
             record_check 6 WARN "gCore: not a composer project?"
         fi
-    else
-        record_check 6 WARN "gCore not installed at $gcore_dir"
     fi
 
     # Check Cargo.toml for version info
