@@ -529,7 +529,11 @@ INFOEOF
 remove_peer() {
     local name="$1"
     local peer_file="${PEERS_DIR}/${name}.conf"
-    local node_user="gnode_node_$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
+    local safe_name
+    safe_name="$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
+    local node_user="gnode_node_${safe_name}"
+    local op_user="gnode_operator_${safe_name}"
+    local gm_user="geomesh_worker_${safe_name}"
     local cred_dir="/etc/geodineum/credentials" admin_pwfile found=false
     admin_pwfile="${cred_dir}/valkey.password"
     [[ -r "$admin_pwfile" ]] || admin_pwfile="${cred_dir}/valkey_admin.password"
@@ -552,17 +556,20 @@ remove_peer() {
         found=true
         [[ "$DRY_RUN" == "true" ]] && echo "  [DRY] Would drop peer_${name} from ${STATE_FILE}" || drop_state "peer_${name}"
     fi
-    if [[ -r "$admin_pwfile" && -n "$(vk_admin ACL GETUSER "$node_user" 2>/dev/null)" ]]; then
-        found=true
-        if [[ "$DRY_RUN" == "true" ]]; then
-            echo "  [DRY] Would remove ValKey identity ${node_user}"
-        elif [[ "$(vk_admin ACL DELUSER "$node_user")" == 1 ]]; then
-            vk_admin ACL SAVE >/dev/null 2>&1 || log_warning "ACL SAVE failed — the removal holds until ValKey restarts"
-            log_success "ValKey identity removed: ${node_user}"
-        else
-            log_error "Could not remove ValKey identity ${node_user}"; return 1
+    local _u
+    for _u in "$node_user" "$op_user" "$gm_user"; do
+        if [[ -r "$admin_pwfile" && -n "$(vk_admin ACL GETUSER "$_u" 2>/dev/null)" ]]; then
+            found=true
+            if [[ "$DRY_RUN" == "true" ]]; then
+                echo "  [DRY] Would remove ValKey identity ${_u}"
+            elif [[ "$(vk_admin ACL DELUSER "$_u")" == 1 ]]; then
+                vk_admin ACL SAVE >/dev/null 2>&1 || log_warning "ACL SAVE failed — the removal holds until ValKey restarts"
+                log_success "ValKey identity removed: ${_u}"
+            else
+                log_error "Could not remove ValKey identity ${_u}"; return 1
+            fi
         fi
-    fi
+    done
     if [[ "$found" != true ]]; then
         log_info "No peer, state or identity for '${name}' on this master"
     fi
@@ -865,7 +872,9 @@ expand_node() {
 
     # Per-node ValKey identity (mandatory). Validate & mint BEFORE adding the WireGuard
     # peer so an ACL failure never leaves an orphaned live WG peer or IP allocation.
-    local node_user="gnode_node_$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
+    local safe_name
+    safe_name="$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_' '_')"
+    local node_user="gnode_node_${safe_name}"
     local node_pw="" acl_rule_file="/etc/geodineum/components/gnode-daemon/acl-daemon-tier.rule"
     local admin_pwfile="${cred_dir}/valkey.password"
     [[ -r "$admin_pwfile" ]] || admin_pwfile="${cred_dir}/valkey_admin.password"
@@ -873,9 +882,14 @@ expand_node() {
     local node_tier=""
     # shellcheck source=acl-tiers.sh
     source "${SCRIPT_DIR}/acl-tiers.sh"
-    [[ -r "$acl_rule_file" ]] && node_tier="$(acl_node_tier "$acl_rule_file")"
+    if [[ "$NODE_TIER" == "admin" ]]; then
+        node_user="gnode_operator_${safe_name}"
+        node_tier="$(acl_operator_tier)"
+    else
+        [[ -r "$acl_rule_file" ]] && node_tier="$(acl_node_tier "$acl_rule_file")"
+    fi
     if [[ -z "$node_tier" || ! -r "$admin_pwfile" ]]; then
-        log_error "Cannot enroll '${name}': daemon-tier ACL rule or admin credential unreadable."
+        log_error "Cannot enroll '${name}': ACL tier rule or admin credential unreadable."
         log_error "  rule: ${acl_rule_file}"
         log_error "  Refusing to emit a bundle with the shared gnode_daemon password."
         return 1
@@ -885,12 +899,14 @@ expand_node() {
     # Unquoted on purpose: the tier is whitespace-separated ACL tokens
     # that must arrive as separate arguments.
     # valkey-cli exits 0 on server errors, so match the reply, not $?.
-    # shellcheck disable=SC2086
     # '#<sha256>' rather than '>plaintext': the plaintext would sit in valkey-cli's
     # argv, readable by any local user in /proc/<pid>/cmdline. printf is a builtin,
     # so the password reaches sha256sum on stdin only.
+    set -f
+    # shellcheck disable=SC2086
     _acl_out="$(REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" \
         ACL SETUSER "$node_user" resetpass "#$(printf '%s' "$node_pw" | sha256sum | cut -d' ' -f1)" $node_tier 2>&1)"
+    set +f
     if [[ "$_acl_out" == "OK" ]]; then
         REDISCLI_AUTH="$(cat "$admin_pwfile")" valkey-cli -p "${VALKEY_PORT:-47445}" ACL SAVE >/dev/null 2>&1 || true
         log_success "Minted per-node ValKey identity: ${node_user}"

@@ -45,6 +45,56 @@ ACL_PROXY_COMMANDS=(
     -module -cluster -replicaof -shutdown -save -bgsave -bgrewriteaof -monitor
 )
 
+# Roaming admin workstation / operator identity (`gnode_operator_<name>`).
+# Grants constellation inspect, topology/stream operations and command dispatch without
+# exposing master-only ValKey root (`valkey.password`), ACL/CONFIG mutation, or Lua library writes.
+# Revocable in one `geodineum node remove <name>` if a workstation is lost.
+ACL_OPERATOR_COMMANDS=(
+    +@read +@stream +@pubsub +@connection +@transaction
+    +xadd +xack +xclaim +xgroup +xdel +xtrim
+    +set +setex +del +expire +incr +decr
+    +hset +hdel +hmset +hincrby
+    +sadd +srem +lpush +rpush +lpop +rpop +zadd +zrem
+    +fcall +fcall_ro +scan
+    -@dangerous -@admin
+    "-function|load" "-function|delete" "-function|flush" "-function|restore"
+    -eval -evalsha -eval_ro -evalsha_ro -script
+    -keys -flushdb -flushall -swapdb -move -migrate -debug -config -acl
+    -module -cluster -replicaof -shutdown -save -bgsave -bgrewriteaof -monitor
+)
+
+acl_operator_tier() {
+    printf 'on resetkeys ~* resetchannels &* nocommands %s\n' "${ACL_OPERATOR_COMMANDS[*]}"
+}
+
+# GeoMesh PrivateOwner worker identity (`geomesh_worker_<node>` — MAN-014 A3).
+# STRICTLY for PrivateOwner (owner hardware) ONLY; ComputeOnly & ShardVolunteer MUST hold
+# ZERO ValKey credentials. Scoped exclusively to `{<constellation>}:geomesh:*`.
+ACL_GEOMESH_WORKER_COMMANDS=(
+    +ping +auth +select +hello "+client|id" "+client|getname" "+client|setname" "+client|setinfo"
+    +xread +xreadgroup +xadd +xack +xclaim +xpending +xinfo +xlen +xgroup
+    +get +set +setex +del +exists +ttl +expire
+    +hget +hset +hgetall +hexists +hkeys
+    +sismember +smembers
+    +publish +subscribe +unsubscribe
+    +multi +exec +discard +time
+)
+
+acl_geomesh_worker_tier() {
+    local ns="${1:-geodineum}"
+    printf 'on clearselectors resetkeys ~{%s}:geomesh:* resetchannels &{%s}:geomesh:* nocommands %s\n' \
+        "$ns" "$ns" "${ACL_GEOMESH_WORKER_COMMANDS[*]}"
+}
+
+# GeoMesh DMZ stateless broker identity (`geomesh_broker_public` — MAN-014 A1).
+# Bridges outbound volunteer HTTPS/QUIC workers to ONLY the public volunteer job namespace,
+# revocation set, node heartbeats, invites, and fraud-proof log — never private/cartridge jobs.
+acl_geomesh_broker_tier() {
+    local ns="${1:-geodineum}"
+    printf 'on clearselectors resetkeys ~{%s}:geomesh:public:* %%R~{%s}:geomesh:revoked ~{%s}:geomesh:nodes ~{%s}:geomesh:fraud_proofs ~{%s}:geomesh:invites resetchannels &{%s}:geomesh:public:* nocommands %s\n' \
+        "$ns" "$ns" "$ns" "$ns" "$ns" "$ns" "${ACL_GEOMESH_WORKER_COMMANDS[*]}"
+}
+
 # "+scan" or "-scan" for the manifest at $1 and the shape at $2. The manifest's
 # `keyspace_scan: true|false` decides; without it a site keeps SCAN (gCore's cache
 # invalidation and admin pages list the site's keys through it) and any other shape does not.

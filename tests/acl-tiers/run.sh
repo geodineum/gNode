@@ -112,6 +112,44 @@ check "PING" "$(as $C PING)" PONG
 check "MULTI/EXEC" "$(printf 'MULTI\nINCR {svc}:n\nEXEC\n' | REDISCLI_AUTH=pw valkey-cli -p "$PORT" --no-auth-warning --raw --user $C | tail -1)" 1
 check "opted-in client may SCAN" "$(verdict "$(as gnode_client_scanner SCAN 0)")" OK
 
+echo "Roaming operator tier (gnode_operator_laptop): inspect/dispatch allowed; admin/Lua/flush refused"
+set -f
+# shellcheck disable=SC2046
+vk ACL SETUSER gnode_operator_laptop resetpass '>pw' $(acl_operator_tier) >/dev/null
+set +f
+check "operator PING" "$(as gnode_operator_laptop PING)" PONG
+check "operator HGETALL topology" "$(verdict "$(as gnode_operator_laptop HGETALL '{geodineum}:gnode:constellation:entities')")" OK
+check "operator XADD command stream" "$(verdict "$(as gnode_operator_laptop XADD '{site_n}:gnode:unified:production' '*' t c c ping)")" OK
+check "operator FCALL allowed" "$(as gnode_operator_laptop FCALL GNODE_X 0)" admin
+check "operator FUNCTION LOAD refused" "$(verdict "$(as gnode_operator_laptop FUNCTION LOAD REPLACE "$REPLACE")")" NOPERM
+check "operator FLUSHALL refused" "$(verdict "$(as gnode_operator_laptop FLUSHALL)")" NOPERM
+check "operator CONFIG GET refused" "$(verdict "$(as gnode_operator_laptop CONFIG GET port)")" NOPERM
+check "operator ACL LIST refused" "$(verdict "$(as gnode_operator_laptop ACL LIST)")" NOPERM
+check "operator EVAL refused" "$(verdict "$(as gnode_operator_laptop EVAL 'return 1' 0)")" NOPERM
+
+echo "GeoMesh PrivateOwner worker (geomesh_worker_box) & DMZ broker (geomesh_broker_public): strict keyspace isolation (MAN-014)"
+vk SET '{geodineum}:geomesh:private_job' secret_priv >/dev/null
+vk SET '{geodineum}:geomesh:public:job1' public_ok >/dev/null
+vk SADD '{geodineum}:geomesh:revoked' bad-node-1 >/dev/null
+set -f
+# shellcheck disable=SC2046
+vk ACL SETUSER geomesh_worker_box resetpass '>pw' $(acl_geomesh_worker_tier geodineum) >/dev/null
+# shellcheck disable=SC2046
+vk ACL SETUSER geomesh_broker_public resetpass '>pw' $(acl_geomesh_broker_tier geodineum) >/dev/null
+set +f
+check "geomesh worker reads {geodineum}:geomesh:*" "$(as geomesh_worker_box GET '{geodineum}:geomesh:private_job')" secret_priv
+check "geomesh worker REFUSED {other}:secret" "$(verdict "$(as geomesh_worker_box GET '{other}:secret')")" NOPERM
+check "geomesh worker REFUSED {geodineum}:gnode:*" "$(verdict "$(as geomesh_worker_box HGETALL '{geodineum}:gnode:constellation:entities')")" NOPERM
+check "geomesh worker REFUSED SCAN" "$(verdict "$(as geomesh_worker_box SCAN 0)")" NOPERM
+check "geomesh broker reads {geodineum}:geomesh:public:*" "$(as geomesh_broker_public GET '{geodineum}:geomesh:public:job1')" public_ok
+check "geomesh broker reads revoked set" "$(as geomesh_broker_public SISMEMBER '{geodineum}:geomesh:revoked' bad-node-1)" 1
+check "geomesh broker REFUSED writing revoked set" "$(verdict "$(as geomesh_broker_public SADD '{geodineum}:geomesh:revoked' x)")" NOPERM
+check "geomesh broker REFUSED private geomesh key" "$(verdict "$(as geomesh_broker_public GET '{geodineum}:geomesh:private_job')")" NOPERM
+check "geomesh broker REFUSED {other}:secret" "$(verdict "$(as geomesh_broker_public GET '{other}:secret')")" NOPERM
+check "mint-geomesh-worker refuses shard-volunteer" "$(bash "$TREE/scripts/mint-geomesh-worker-identity.sh" friend-01 --tier shard-volunteer --dry-run >/dev/null 2>&1; echo $?)" 2
+check "mint-geomesh-worker refuses compute-only" "$(bash "$TREE/scripts/mint-geomesh-worker-identity.sh" friend-02 --tier compute-only --dry-run >/dev/null 2>&1; echo $?)" 2
+check "mint-geomesh-worker accepts private-owner --dry-run" "$(bash "$TREE/scripts/mint-geomesh-worker-identity.sh" home-01 --tier private-owner --dry-run >/dev/null 2>&1; echo $?)" 0
+
 if [[ -n "$BIN" ]]; then
     echo "The daemon as a joined node under the node tier"
     mkdir -p "$W/creds" "$W/nodes"; printf pw > "$W/creds/valkey_node.password"
