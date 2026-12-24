@@ -128,7 +128,7 @@ import json, sys
 # on a site that has not configured it turns every grant notification into a
 # per-channel failure and retry churn. The dispatch block exists here only to
 # carry the buttons; where the message goes stays the site operator|s call.
-d = {}
+d = {"digest_group": "grants"}
 m = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else ""
 if m:
     d["reply_markup"] = json.loads(m)
