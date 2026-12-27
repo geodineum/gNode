@@ -9,27 +9,10 @@
 -- 
 
 
+-- Only the counter: a record per call (metrics:detailed:*) was read by nothing, and its cap needed ZREMRANGEBYRANK, which a site may not run.
 local function track_metric_unsafe(site_id, metric, value, context)
     local metrics_key = '{' .. site_id .. '}:metrics'
     server.call('HINCRBY', metrics_key, metric, value or 1)
-
-    -- If context provided, record detailed metrics
-    if context then
-        local ctx_key = '{' .. site_id .. '}:metrics:detailed:' .. metric
-        local timestamp = server.call('TIME')[1]
-
-        -- Store context as JSON in a sorted set for time-ordered access
-        local ok, ctx_json = pcall(cjson.encode, context)
-        if ok and ctx_json then
-            server.call('ZADD', ctx_key, timestamp, timestamp .. ':' .. ctx_json)
-
-            -- Keep only recent metrics (last 1000)
-            local count = server.call('ZCARD', ctx_key)
-            if count > 1000 then
-                server.call('ZREMRANGEBYRANK', ctx_key, 0, count - 1001)
-            end
-        end
-    end
 end
 -- A metric never fails the operation it measures (a NOPERM on a trim once left every lock acquired-then-errored).
 local function track_metric(...)

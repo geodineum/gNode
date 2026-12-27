@@ -39,10 +39,19 @@ use std::path::Path;
 pub const ERR_STANDALONE_ED25519_RETIRED: &str =
     "standalone ed25519 receipts are retired; hybrid-ed25519-mldsa65 or PQ required";
 
-/// How long receipts are retained. gFlow workflows carry deadlines "measured in
-/// weeks"; COMMS keeps its delivery status 30 days. 30 days covers both and is
-/// the age floor for the receipt stream's trim.
+/// The longest a receipt stays on the stream. gFlow workflows carry deadlines "measured in
+/// weeks"; COMMS keeps its delivery status 30 days. 30 days covers both.
 pub const RECEIPT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// What STORE has written leaves the stream at this age: today's and yesterday's receipts are
+/// read here (COMMS's morning summary), with a day to spare. STORE keeps them for years.
+pub const RECEIPT_HOT_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+
+/// STORE reads each stream in a group per adapter and acknowledges an entry only once it is written.
+const STORE_GROUP_PREFIX: &str = "geodineum-store:";
+
+/// STORE's groups on a stream are asked at most this often; in between the last answer is used.
+const STORE_MARK_TTL_MS: u64 = 60_000;
 
 /// Current receipt schema version. Bump on any wire-field change.
 pub const RECEIPT_SCHEMA_VERSION: u32 = 1;
@@ -720,14 +729,19 @@ pub fn emit_receipt(
         cmd.query(conn)?
     };
 
-    // Age-based trim: drop receipts older than the retention floor.
-    let cutoff_ms = now_ms.saturating_sub(RECEIPT_RETENTION_MS);
-    let cutoff_id = format!("{}-0", cutoff_ms);
+    let mark = match cached_mark(&key, now_ms) {
+        Some(m) => m,
+        None => {
+            let m = store_mark_sync(conn, &key);
+            remember_mark(&key, now_ms, m)
+        }
+    };
+    let (ms, seq) = trim_cutoff(now_ms, mark);
     let _: redis::RedisResult<i64> = redis::cmd("XTRIM")
         .arg(&key)
         .arg("MINID")
         .arg("~")
-        .arg(&cutoff_id)
+        .arg(format!("{ms}-{seq}"))
         .query(conn);
 
     Ok(id)
@@ -752,17 +766,142 @@ pub async fn emit_receipt_async(
         cmd.query_async(conn).await?
     };
 
-    let cutoff_ms = now_ms.saturating_sub(RECEIPT_RETENTION_MS);
-    let cutoff_id = format!("{}-0", cutoff_ms);
+    let mark = match cached_mark(&key, now_ms) {
+        Some(m) => m,
+        None => {
+            let m = store_mark_async(conn, &key).await;
+            remember_mark(&key, now_ms, m)
+        }
+    };
+    let (ms, seq) = trim_cutoff(now_ms, mark);
     let _: redis::RedisResult<i64> = redis::cmd("XTRIM")
         .arg(&key)
         .arg("MINID")
         .arg("~")
-        .arg(&cutoff_id)
+        .arg(format!("{ms}-{seq}"))
         .query_async(conn)
         .await;
 
     Ok(id)
+}
+
+/// A stream entry id as (ms, seq); one that does not parse reads as 0-0, which trims nothing.
+fn parse_stream_id(id: &str) -> (u64, u64) {
+    let mut it = id.splitn(2, '-');
+    let ms = it.next().and_then(|v| v.parse().ok());
+    let seq = it.next().map(|v| v.parse().ok()).unwrap_or(Some(0));
+    match (ms, seq) {
+        (Some(ms), Some(seq)) => (ms, seq),
+        _ => (0, 0),
+    }
+}
+
+/// Where a receipt stream is trimmed (XTRIM MINID). `store`: the first id STORE has not yet
+/// written, over all its groups on the stream, or None when it has no group there. What STORE
+/// has written goes once it is RECEIPT_HOT_MS old; nothing stays past RECEIPT_RETENTION_MS.
+pub fn trim_cutoff(now_ms: u64, store: Option<(u64, u64)>) -> (u64, u64) {
+    let ceiling = (now_ms.saturating_sub(RECEIPT_RETENTION_MS), 0);
+    match store {
+        None => ceiling,
+        Some(written) => written.min((now_ms.saturating_sub(RECEIPT_HOT_MS), 0)).max(ceiling),
+    }
+}
+
+fn bulk(v: &redis::Value) -> Option<String> {
+    match v {
+        redis::Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        redis::Value::SimpleString(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// From an XINFO GROUPS reply, per STORE group: its name, pending count and last delivered id.
+fn store_groups(reply: &[redis::Value]) -> Vec<(String, i64, (u64, u64))> {
+    let mut out = Vec::new();
+    for g in reply {
+        let redis::Value::Array(kv) = g else { continue };
+        let (mut name, mut pending, mut last) = (None, None, None);
+        for pair in kv.chunks(2) {
+            let [k, v] = pair else { continue };
+            match bulk(k).as_deref() {
+                Some("name") => name = bulk(v),
+                Some("pending") => pending = if let redis::Value::Int(n) = v { Some(*n) } else { None },
+                Some("last-delivered-id") => last = bulk(v).map(|s| parse_stream_id(&s)),
+                _ => {}
+            }
+        }
+        if let (Some(name), Some(pending), Some(last)) = (name, pending, last) {
+            if name.starts_with(STORE_GROUP_PREFIX) {
+                out.push((name, pending, last));
+            }
+        }
+    }
+    out
+}
+
+/// The oldest pending id from an XPENDING summary reply ([count, smallest, greatest, consumers]).
+fn oldest_pending(reply: &redis::Value) -> Option<(u64, u64)> {
+    let redis::Value::Array(items) = reply else { return None };
+    items.get(1).and_then(bulk).map(|s| parse_stream_id(&s))
+}
+
+/// The first id not written yet, over STORE's groups: a group's oldest pending entry, or else its
+/// last delivered one (written, kept to be safe). Some(None): STORE has no group on the stream.
+/// None: the groups could not be read, so nothing is known.
+pub fn store_mark_sync(conn: &mut Connection, key: &str) -> Option<Option<(u64, u64)>> {
+    let reply: Vec<redis::Value> = redis::cmd("XINFO").arg("GROUPS").arg(key).query(conn).ok()?;
+    let mut mark: Option<(u64, u64)> = None;
+    for (name, pending, last) in store_groups(&reply) {
+        let at = if pending > 0 {
+            let p: redis::Value = redis::cmd("XPENDING").arg(key).arg(&name).query(conn).ok()?;
+            oldest_pending(&p)?
+        } else {
+            last
+        };
+        mark = Some(mark.map_or(at, |m| m.min(at)));
+    }
+    Some(mark)
+}
+
+async fn store_mark_async(conn: &mut redis::aio::MultiplexedConnection, key: &str) -> Option<Option<(u64, u64)>> {
+    let reply: Vec<redis::Value> = redis::cmd("XINFO").arg("GROUPS").arg(key).query_async(conn).await.ok()?;
+    let mut mark: Option<(u64, u64)> = None;
+    for (name, pending, last) in store_groups(&reply) {
+        let at = if pending > 0 {
+            let p: redis::Value = redis::cmd("XPENDING").arg(key).arg(&name).query_async(conn).await.ok()?;
+            oldest_pending(&p)?
+        } else {
+            last
+        };
+        mark = Some(mark.map_or(at, |m| m.min(at)));
+    }
+    Some(mark)
+}
+
+/// Per stream: when STORE's groups were asked, what they answered, and when a missing STORE was last said.
+type MarkCache = std::collections::HashMap<String, (u64, Option<(u64, u64)>, u64)>;
+
+fn mark_cache() -> &'static std::sync::Mutex<MarkCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<MarkCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(MarkCache::new()))
+}
+
+fn cached_mark(key: &str, now_ms: u64) -> Option<Option<(u64, u64)>> {
+    let cache = mark_cache().lock().ok()?;
+    cache.get(key).filter(|(at, _, _)| now_ms.saturating_sub(*at) < STORE_MARK_TTL_MS).map(|(_, m, _)| *m)
+}
+
+fn remember_mark(key: &str, now_ms: u64, asked: Option<Option<(u64, u64)>>) -> Option<(u64, u64)> {
+    let mark = asked.flatten();
+    if let Ok(mut cache) = mark_cache().lock() {
+        let said = cache.get(key).map(|(_, _, s)| *s).unwrap_or(0);
+        let say = asked == Some(None) && now_ms.saturating_sub(said) >= 24 * 60 * 60 * 1000;
+        if say {
+            log::warn!("{key}: no STORE group has these receipts; they stay here {} days and are not kept beyond", RECEIPT_RETENTION_MS / 86_400_000);
+        }
+        cache.insert(key.to_string(), (now_ms, mark, if say { now_ms } else { said }));
+    }
+    mark
 }
 
 // ───────────────────────────── emission context ─────────────────────────────
@@ -895,6 +1034,45 @@ pub fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    const DAY: u64 = 86_400_000;
+
+    #[test]
+    fn trim_keeps_what_store_has_not_written_and_drops_the_rest_after_three_days() {
+        let now = 100 * DAY;
+        // STORE written up to just now: three days stay.
+        assert_eq!(trim_cutoff(now, Some((now - 1000, 0))), (now - 3 * DAY, 0));
+        // STORE five days behind: everything it lacks stays.
+        assert_eq!(trim_cutoff(now, Some((now - 5 * DAY, 7))), (now - 5 * DAY, 7));
+        // STORE forty days behind, or absent: the 30-day ceiling, as before.
+        assert_eq!(trim_cutoff(now, Some((now - 40 * DAY, 0))), (now - 30 * DAY, 0));
+        assert_eq!(trim_cutoff(now, None), (now - 30 * DAY, 0));
+        // A group created but never read (0-0) holds everything up to the ceiling.
+        assert_eq!(trim_cutoff(now, Some((0, 0))), (now - 30 * DAY, 0));
+    }
+
+    #[test]
+    fn stream_ids_parse_and_a_bad_one_trims_nothing() {
+        assert_eq!(parse_stream_id("1798351408000-3"), (1798351408000, 3));
+        assert_eq!(parse_stream_id("1798351408000"), (1798351408000, 0));
+        assert_eq!(parse_stream_id("x-1"), (0, 0));
+        assert_eq!(parse_stream_id("5-y"), (0, 0));
+    }
+
+    #[test]
+    fn only_store_groups_count_and_their_marks_are_read() {
+        use redis::Value::{Array, BulkString, Int};
+        let b = |s: &str| BulkString(s.as_bytes().to_vec());
+        let reply = vec![
+            Array(vec![b("name"), b("geodineum-store:pg"), b("consumers"), Int(1), b("pending"), Int(0), b("last-delivered-id"), b("500-2")]),
+            Array(vec![b("name"), b("observer"), b("consumers"), Int(1), b("pending"), Int(0), b("last-delivered-id"), b("1-0")]),
+            Array(vec![b("name"), b("geodineum-store:sq"), b("consumers"), Int(1), b("pending"), Int(3), b("last-delivered-id"), b("900-0")]),
+        ];
+        let g = store_groups(&reply);
+        assert_eq!(g, vec![("geodineum-store:pg".to_string(), 0, (500, 2)), ("geodineum-store:sq".to_string(), 3, (900, 0))]);
+        assert_eq!(oldest_pending(&Array(vec![Int(3), b("450-1"), b("899-0"), Array(vec![])])), Some((450, 1)));
+        assert_eq!(oldest_pending(&Array(vec![Int(0), redis::Value::Nil, redis::Value::Nil, redis::Value::Nil])), None);
+    }
 
     // Serialize tests that read or mutate GNODE_RECEIPT_ALG.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
