@@ -81,7 +81,13 @@ impl ManageConnection for RedisConnectionManager {
     }
 
     fn is_valid(&self, conn: &mut Connection) -> Result<(), Self::Error> {
-        cmd("PING").query::<String>(conn).map(|_| ())
+        match cmd("PING").query::<String>(conn) {
+            Ok(_) => Ok(()),
+            // ValKey refuses PING with MISCONF while it cannot save: the connection is sound, and treating it as broken
+            // reconnected and logged in a loop (12-27: about 2000 lines a second for the five minutes it lasted).
+            Err(e) if e.code() == Some("MISCONF") => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn has_broken(&self, _conn: &mut Connection) -> bool {
@@ -529,5 +535,25 @@ mod tests {
         // The pool should maintain no more than max_size connections
         // (this assertion doesn't depend on Redis being available)
         assert!(total_conns <= max_pool_size);
+    }
+}
+
+#[cfg(test)]
+mod misconf_tests {
+    use super::*;
+
+    /// A throwaway ValKey that saves, in a folder it cannot write, so a BGSAVE fails and it answers MISCONF:
+    ///   GNODE_TEST_VALKEY_MISCONF_URL=redis://127.0.0.1:6395 cargo test --lib misconf -- --ignored
+    #[test]
+    #[ignore]
+    fn a_connection_valkey_answers_misconf_on_stays_in_the_pool() {
+        let Ok(url) = std::env::var("GNODE_TEST_VALKEY_MISCONF_URL") else { return };
+        let manager = RedisConnectionManager::new(Client::open(url).unwrap());
+        let mut conn = manager.connect().unwrap();
+        let ping: redis::RedisResult<String> = cmd("PING").query(&mut conn);
+        assert_eq!(ping.unwrap_err().code(), Some("MISCONF"), "the server must be in MISCONF for this test");
+        assert!(manager.is_valid(&mut conn).is_ok());
+        let write: redis::RedisResult<String> = cmd("SET").arg("k").arg("v").query(&mut conn);
+        assert_eq!(write.unwrap_err().code(), Some("MISCONF"), "writes are still refused, to the caller");
     }
 }

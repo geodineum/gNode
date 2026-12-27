@@ -928,7 +928,7 @@ pub fn process_command_batch(
     let batch_size = commands.len();
 
     if debug_level >= LogLevel::Info {
-        info!("Processing batch of {} commands", batch_size);
+        debug!("Processing batch of {} commands", batch_size);
     }
 
     // Log metrics for monitoring
@@ -1090,7 +1090,7 @@ pub fn process_command_batch(
     // Step 3: Process regular (non-batch) commands
     if !regular_commands.is_empty() {
         if debug_level >= LogLevel::Info {
-            info!("Processing {} regular command(s)", regular_commands.len());
+            debug!("Processing {} regular command(s)", regular_commands.len());
         }
         
         for (_, command_obj) in &regular_commands {
@@ -1109,7 +1109,7 @@ pub fn process_command_batch(
             // metadata" command runs.
             if crate::integration::relay::reply::addressed_to_another_party(command_obj) {
                 if debug_level >= LogLevel::Info {
-                    info!(
+                    debug!(
                         "Command '{}' carries relay metadata (_rt={:?}, _rr={:?}) — leaving it for the owning service",
                         command.command, command_obj.relay_target, command_obj.relay_reply_to
                     );
@@ -1120,7 +1120,7 @@ pub fn process_command_batch(
             let refused = crate::integration::tenant_guard::apply(stream_key, &mut command);
 
             if debug_level >= LogLevel::Info {
-                info!("Processing regular command: {} (ID: {})", command.command, command.id);
+                debug!("Processing regular command: {} (ID: {})", command.command, command.id);
             }
             
             // Lane lookup — every command declares its execution lane
@@ -1141,7 +1141,7 @@ pub fn process_command_batch(
             let lane = registry.get_lane(&command.command);
             let async_available = registry.has_async(&command.command);
             if debug_level >= LogLevel::Info {
-                info!(
+                debug!(
                     "Dispatching {} (lane={:?}, async_available={}, concurrent_lane_initialized={})",
                     command.command,
                     lane,
@@ -1230,7 +1230,7 @@ pub fn process_command_batch(
                 debug_mode,
             ) {
                 if debug_level >= LogLevel::Info {
-                    info!("Wrote response to polling key: {}", response_key);
+                    debug!("Wrote response to polling key: {}", response_key);
                 }
             }
 
