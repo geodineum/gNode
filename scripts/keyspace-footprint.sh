@@ -12,6 +12,7 @@
 #   ./keyspace-footprint.sh report             summarise the profile
 #   ./keyspace-footprint.sh propose            candidate ACL keyspace
 #   ./keyspace-footprint.sh dryrun <user>      replay observations at a user
+#   ./keyspace-footprint.sh fold               fold an older raw profile into counted shapes, without sampling
 #
 # Environment:
 #   VALKEY_HOST / VALKEY_PORT   from bootstrap.env when unset
@@ -29,6 +30,12 @@
 #
 # The profile contains real key names, some embedding site ids. It is 0600
 # and lives outside any repo. Do not commit it.
+#
+# The profile keeps each (user, command, key shape, origin) ONCE, with how often
+# it was seen and the first and last day: it grows with what is new, not with
+# traffic. One line per observation once filled aesir's / in eight days
+# (5.6 GB, 2026-12-27). An older profile of raw lines folds in at the next sample.
+#   user <TAB> command <TAB> key shape <TAB> origin <TAB> count <TAB> first day <TAB> last day
 set -uo pipefail
 
 CREDS="${GNODE_CREDENTIAL_DIR:-/etc/geodineum/credentials}"
@@ -65,7 +72,30 @@ normalise_key() {
         -e 's/:[0-9]{6,}(:|$)/:*\1/g' 2>/dev/null
 }
 
+# Fold observations (4 columns, one per line) into the profile: one line per (user, command, shape, origin), counted, with its first
+# and last day. A line of an older profile without a count is one observation. Written aside and moved, so a cut-off run leaves the
+# old profile whole.
+merge_profile() {
+    local day; day="$(date +%F)"
+    awk -F'\t' -v OFS='\t' -v D="$day" '
+        { k=$1 FS $2 FS $3 FS $4; c=($5 ~ /^[0-9]+$/) ? $5 : 1
+          f=($6 != "") ? $6 : D; l=($7 != "") ? $7 : D
+          n[k]+=c; if (!(k in a) || f < a[k]) a[k]=f; if (!(k in z) || l > z[k]) z[k]=l }
+        END { for (k in n) print k, n[k], a[k], z[k] }' "$PROFILE" "$1" | sort > "${PROFILE}.new" \
+        && chmod 0600 "${PROFILE}.new" && mv -f "${PROFILE}.new" "$PROFILE"
+}
+
+# Observations in the profile: the sum of the counts.
+observed() { awk -F'\t' '{s += ($5 ~ /^[0-9]+$/) ? $5 : 1} END {print s+0}' "$PROFILE"; }
+
 case "$ACTION" in
+fold)
+    # an older profile of raw lines, folded once without sampling (also what a sample does first)
+    [ -s "$PROFILE" ] || { echo "No profile at $PROFILE" >&2; exit 1; }
+    before="$(du -h "$PROFILE" | cut -f1)"; merge_profile /dev/null
+    echo "   folded: ${before} -> $(du -h "$PROFILE" | cut -f1), $(wc -l < "$PROFILE") distinct shapes, $(observed) observations"
+    ;;
+
 sample)
     echo "== sampling ${WINDOW}s on ${HOST}:${PORT} =="
     echo "   MONITOR reduces throughput for the duration. Keep windows short."
@@ -86,7 +116,7 @@ sample)
     # PHP connects per request and disconnects, so a single snapshot at
     # window-start sees almost nothing. Resample throughout and union.
     MAPFILE_="$(mktemp)"; TMP="$(mktemp)"
-    trap 'rm -f "$MAPFILE_" "$TMP" "${TMP}.tok"' EXIT
+    trap 'rm -f "$MAPFILE_" "$TMP" "${TMP}.tok" "${TMP}.obs"' EXIT
     ( i=0; while [ "$i" -lt "$WINDOW" ]; do snapshot_clients >> "$MAPFILE_"; sleep 1; i=$((i+1)); done ) &
     MAPPID_=$!
     snapshot_clients >> "$MAPFILE_"
@@ -137,6 +167,7 @@ sample)
     # it matters because those commands are ACL-checked against the caller.
     mkdir -p "$(dirname "$PROFILE")" 2>/dev/null
     touch "$PROFILE"; chmod 0600 "$PROFILE"
+    OBS="${TMP}.obs"; : > "$OBS"
     last_user=""
     kept=0; dropped=0
     while IFS="$(printf '\t')" read -r src rest; do
@@ -152,27 +183,28 @@ sample)
         cmd_u="$(printf '%s' "${rest%%$(printf '\t')*}" | tr 'a-z' 'A-Z')"
         keys="${SIG_KEYS[$rest]:-}"
         if [ -z "$keys" ]; then
-            printf '%s\t%s\t\t%s\n' "$obs_user" "$cmd_u" "$origin" >> "$PROFILE"
+            printf '%s\t%s\t\t%s\n' "$obs_user" "$cmd_u" "$origin" >> "$OBS"
         else
             while IFS= read -r k; do
                 [ -z "$k" ] && continue
                 printf '%s\t%s\t%s\t%s\n' "$obs_user" "$cmd_u" \
-                    "$(printf '%s' "$k" | normalise_key)" "$origin" >> "$PROFILE"
+                    "$(printf '%s' "$k" | normalise_key)" "$origin" >> "$OBS"
             done <<<"$keys"
         fi
         case "$cmd_u" in
             FCALL*) fn="${rest#*$(printf '\t')}"; fn="${fn%%$(printf '\t')*}"
-                    printf '%s\tFN:%s\t\t%s\n' "$obs_user" "$fn" "$origin" >> "$PROFILE" ;;
+                    printf '%s\tFN:%s\t\t%s\n' "$obs_user" "$fn" "$origin" >> "$OBS" ;;
         esac
     done < "${TMP}.tok"
     echo "   kept ${kept}, dropped ${dropped} (excluded users: ${EXCLUDE_USERS})"
-    echo "   profile now $(wc -l < "$PROFILE") observations -> $PROFILE"
+    merge_profile "$OBS"
+    echo "   profile now $(wc -l < "$PROFILE") distinct shapes, $(observed) observations -> $PROFILE"
     ;;
 
 report)
     [ -s "$PROFILE" ] || { echo "No profile yet. Run: $0 sample" >&2; exit 1; }
     echo "== observations by user (client vs lua-internal) =="
-    awk -F'\t' '{print $1"\t"$4}' "$PROFILE" | sort | uniq -c | sort -rn
+    awk -F'\t' '{c[$1"\t"$4] += ($5 ~ /^[0-9]+$/) ? $5 : 1} END {for (k in c) printf "%8d %s\n", c[k], k}' "$PROFILE" | sort -rn
     echo
     echo "== command surface by user =="
     awk -F'\t' '{print $1"\t"$2}' "$PROFILE" | sort -u | awk -F'\t' '{print $1}' \
@@ -182,7 +214,7 @@ report)
     awk -F'\t' '$3!=""{print $1"\t"$3}' "$PROFILE" | sort -u
     echo
     echo "Distinct shapes: $(awk -F'\t' '$3!=""{print $3}' "$PROFILE" | sort -u | wc -l)"
-    echo "Window coverage: $(wc -l < "$PROFILE") observations accumulated"
+    echo "Window coverage: $(observed) observations, from $(awk -F'\t' '$6!=""{print $6}' "$PROFILE" | sort | head -1) to $(awk -F'\t' '$7!=""{print $7}' "$PROFILE" | sort | tail -1)"
     ;;
 
 propose)
@@ -197,7 +229,7 @@ propose)
             | sort -u | sed 's/^/    ~/'
     done
     echo
-    echo "Derived from $(wc -l < "$PROFILE") observations. A pattern absent here"
+    echo "Derived from $(observed) observations. A pattern absent here"
     echo "was NOT OBSERVED, which is not the same as unused. Gate with:"
     echo "  $0 dryrun <candidate_user>"
     ;;
