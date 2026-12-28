@@ -35,7 +35,7 @@ set -euo pipefail
 # =============================================================================
 
 CONFIG_ROOT="/etc/geodineum"
-INSTALL_ROOT="/opt/geodineum"
+INSTALL_ROOT="${GEODINEUM_ROOT:-${INSTALL_ROOT:-/opt/geodineum}}"
 GNODE_USER="gnode"
 GNODE_GROUP="gnode"
 WEB_GROUP="www-data"
