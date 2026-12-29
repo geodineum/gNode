@@ -354,10 +354,12 @@ else
         sed -i '/^After=network.target network-online.target/a Wants=wg-quick@wg-geodineum.service' "$SERVICE_DEST"
     fi
     # The remote master may be mid-reboot when this worker boots (nightly
-    # restarts on both hosts) — a bounded StartLimit would give up for good.
+    # restarts on both hosts) — a bounded StartLimit would give up for good,
+    # and Restart=always ensures recovery even after clean disconnect exits.
     # StartLimitIntervalSec lives in [Unit] where systemd honours it.
     sed -i -E 's/^StartLimitInterval(Sec)?=.*$/StartLimitIntervalSec=0/' "$SERVICE_DEST"
-    echo "✓ Service file installed to $SERVICE_DEST (remote ValKey via VALKEY_HOST=${_bs_host:-unset}; ordered after WireGuard)"
+    sed -i 's/^Restart=on-failure$/Restart=always/' "$SERVICE_DEST"
+    echo "✓ Service file installed to $SERVICE_DEST (remote ValKey via VALKEY_HOST=${_bs_host:-unset}; Restart=always, ordered after WireGuard)"
 fi
 
 # Set permissions
