@@ -978,7 +978,11 @@ BUNDLE
     echo -e "${BOLD}Node '${name}' enrolled: VPN ${peer_ip}, constellations ${constellations}${NODE_TIER:+, tier ${NODE_TIER}}${NC}"
     echo "  Bundle: ${out} (0600 — the node's private key and credentials; delete it once the node has joined)"
     echo ""
-    echo "  on $(hostname -s):  scp ${out} <user>@${endpoint%:*}:"
+    if [[ "$endpoint" == "roaming" || "$endpoint" == "-" ]]; then
+        echo "  on ${name} (pull from master over NAT):  scp ${owner}@${master_ep%:*}:${out} ~/${name}.geodineum-bundle"
+    else
+        echo "  on $(hostname -s):  scp ${out} <user>@${endpoint%:*}:"
+    fi
     local branch
     branch="$(git -C "${GEODINEUM_ROOT:-/opt/geodineum}/Geodineum" rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
     echo "  on ${name}:  git clone -b ${branch} https://github.com/geodineum/Geodineum.git && cd Geodineum"

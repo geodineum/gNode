@@ -650,15 +650,16 @@ echo
 # were deleted in Commits 0.1.f and 0.6.b — this script no longer creates
 # backup units. Report current state for the operator and move on.
 echo
-if systemctl list-unit-files 2>/dev/null | grep -q "valkey-backup.timer"; then
+if [[ "$_remote_valkey" == "true" ]]; then
+    echo "ℹ️  Remote ValKey worker — ValKey backup runs on the constellation master."
+elif systemctl list-unit-files 2>/dev/null | grep -q "valkey-backup.timer"; then
     echo "ℹ️  ValKey backup timer already installed (provisioned by Geodineum installer)."
     systemctl is-active --quiet valkey-backup.timer \
         && echo "  Status: ACTIVE" \
         || echo "  Status: inactive (operator can: sudo systemctl start valkey-backup.timer)"
 else
-    echo "ℹ️  ValKey backup not installed. Run the Geodineum installer's phase_bak"
-    echo "   (sudo ./install.sh --only phase_bak) to provision the timer from"
-    echo "   Geodineum-BAK/scripts/backup-valkey.sh."
+    echo "ℹ️  ValKey backup not installed. Run the Geodineum installer with Geodineum-BAK"
+    echo "   (e.g. sudo ./install.sh --components geodineum-bak) to provision the timer."
 fi
 echo
 
